@@ -22,7 +22,9 @@ _ILLUST_BLOCK_RE = re.compile(
     r"<auto_illust(?P<attrs>[^>]*)>(?P<body>[\s\S]*?)</auto_illust>",
     re.IGNORECASE,
 )
-_DANGLING_OPEN_TAG_RE = re.compile(r"<auto_illust\b[\s\S]*$", re.IGNORECASE)
+_DANGLING_OPEN_TAG_RE = re.compile(r"<auto_illust\b[\s\S]*?(?=<pc_|$)", re.IGNORECASE)
+_PC_META_BLOCK_RE = re.compile(r"<pc_(?:meta|instr)\b[^>]*>[\s\S]*?</pc_(?:meta|instr)>", re.IGNORECASE)
+_SELFIE_TAG_RE = re.compile(r"\bselfie\b", re.IGNORECASE)
 _CHAR_BLOCK_RE = re.compile(
     r"<char(?P<attrs>[^>]*)>(?P<body>[\s\S]*?)</char>",
     re.IGNORECASE,
@@ -286,6 +288,8 @@ def extract_and_strip_illust(text: str) -> tuple[str, IllustRequest | None, bool
 def resolve_effective_prefs(
     settings: AutoIllustSettings,
     companion_prefs: Mapping[str, Any] | None,
+    *,
+    is_selfie: bool = False,
 ) -> dict[str, Any]:
     """Resolve effective fixed-prompt and negative-prompt policy with optional companion linkage."""
     use_companion = settings.sync_companion_settings and isinstance(companion_prefs, Mapping)
@@ -298,7 +302,18 @@ def resolve_effective_prefs(
             companion_prefs.get("apply_fixed_prompt_only_for_character"),
             settings.apply_fixed_prompt_only_for_character,
         )
-        fixed_prompt = _as_str(companion_prefs.get("text2img_fixed_prompt")) or settings.character_fixed_prompt
+        if is_selfie:
+            fixed_prompt = (
+                _as_str(companion_prefs.get("selfie_fixed_prompt"))
+                or _as_str(companion_prefs.get("text2img_fixed_prompt"))
+                or settings.character_fixed_prompt
+            )
+            workflow_neg = _as_str(companion_prefs.get("selfie_negative_prompt")) or _as_str(
+                companion_prefs.get("text2img_negative_prompt")
+            )
+        else:
+            fixed_prompt = _as_str(companion_prefs.get("text2img_fixed_prompt")) or settings.character_fixed_prompt
+            workflow_neg = _as_str(companion_prefs.get("text2img_negative_prompt"))
 
         raw_neg_mode = str(companion_prefs.get("negative_mode") or "safe_default").strip().casefold()
         if raw_neg_mode == "replace":
@@ -307,13 +322,13 @@ def resolve_effective_prefs(
         elif raw_neg_mode == "merge":
             neg_mode = "merge"
             base_neg = merge_csv_tags(
-                _as_str(companion_prefs.get("text2img_negative_prompt")),
+                workflow_neg,
                 _as_str(companion_prefs.get("negative_prompt")),
             )
         else:
-            # safe_default: preserve NAI's own default negative and merge companion's text2img default if customized
+            # safe_default: preserve NAI's own default negative and merge companion's workflow default if customized
             neg_mode = "merge"
-            base_neg = _as_str(companion_prefs.get("text2img_negative_prompt"))
+            base_neg = workflow_neg
         source = "companion"
     else:
         fixed_mode = settings.fixed_prompt_mode
@@ -344,52 +359,63 @@ def build_system_instruction(
     """Build a deterministic, cache-safe static protocol block for the main LLM."""
     lines = [
         PROTOCOL_MARKER,
-        "【单轮场景自动配图协议（仅在自然聊天适合插图时使用）】",
-        "- 在普通聊天中，如果本轮你的回复本身**极具画面感**（例如具体的日常动作、美食/饮品、窗外光影风景、穿搭细节或有氛围的互动瞬间），"
-        "且**本轮你没有调用任何生图/改图工具**，可以在回复文本的**最末尾**另起一行附带一个隐藏标签：",
-        '  <auto_illust subject_mode="character" aspect_ratio="2:3">英文逗号分隔的画面标签</auto_illust>',
-        "- 注意克制：普通闲聊、问答、干聊、严肃讨论或连续几轮对话不要附带；不确定是否需要时宁可不写。",
-        "- **严禁在可见正文里提及该标签或提前承诺“我发张图给你看/拍给你看”**——系统会在发送前自动剥离标签并后台决定是否补发图片，即使跳过或生图失败正文也必须自然完整。",
+        "【单轮场景自动配图协议】",
+        "[触发判断与正文纪律]",
+        "- 对方明确索要图片/自拍/画图/改图，或本轮你已调用任何生图/改图工具时，走对应工具流程，**严禁**附带 `<auto_illust>`。",
+        "- 对方未索要图片时，若本轮你的回复自然落在了**具体、鲜明、可直接定格入画的视觉瞬间**（如当下的肢体动作与神态互动、衣着/肌肤细节、眼前餐食器物、窗外天色光影或所处空间氛围），且相较近期标记 `[已生成配图并发送]` 的画面有新的动作、视角或场景变化，则在回复末尾附带配图标签。",
+        "- 纯问答说理、抽象讨论、简短应声、缺乏具体视觉落点，或仍停留在上一张已配图画面的同一静态姿势/场景时，**不附带**标签。",
+        "- 标签在发送前会被静默剥离，且可能因后台门控跳过而不出图；因此**可见正文必须独立自然完整**，严禁在正文中提及该标签，更**严禁提前承诺或暗示“发张图给你看/拍张照给你”**。",
     ]
 
+    if settings.custom_scene_guidance:
+        lines.append(f"- 额外画面偏好：{settings.custom_scene_guidance}")
+
     if companion_tool_present:
-        lines.append(
-            "- 属性（`subject_mode` / `aspect_ratio` / `negative_prompt`，均可选）及正文提示词写法、NAI V5 原生权重语法、角色外貌参考与负面排除策略，完全沿用本轮已挂载的 `companion_v2_image_generate` 工具声明，无需重复。"
+        lines.extend(
+            [
+                "[标签语法]",
+                "- 位置与结构：在全部可见正文彻底结束后另起一行输出（每轮最多 1 个，禁止夹在正文中）：",
+                '  `<auto_illust subject_mode="character" aspect_ratio="2:3">prompt</auto_illust>`',
+                "- 参数复用：标签体对应 `companion_v2_image_generate` 的 `prompt`；可选属性 `subject_mode`（仅限 `character` 或 `scene_only`，默认 `character`，不使用 `edit_preserve`）、`aspect_ratio`、`negative_prompt` 的取值，以及英文标签/权重语法、角色外貌取用与负面排除规则，均完全沿用本轮 `companion_v2_image_generate` 工具声明。",
+                "- 画面贴合度：严格贴合本轮实际所处的时段光线、环境、当前衣着/身体状态与自然镜头视角（如主观视线特写、互动近景或环境远景）构图，勿脱离当前动作硬套默认站姿。",
+            ]
         )
         if settings.enable_multi_char and multi_char_supported:
             lines.append(
-                "- 多人同框可在 `<auto_illust>` 内使用最多 6 个 `<char x=\"0.3\" y=\"0.5\">单角色标签</char>`（分区与站位规则同工具的 `characters`）。"
+                '- 多人分区（按需）：多人同框可在标签体内使用最多 6 个 `<char x="0.3" y="0.5">单角色标签</char>`（对应工具 `characters` 的坐标与单人描述，槽外仅写人数、构图、环境与光影）。'
             )
     else:
         eff = resolve_effective_prefs(settings, companion_prefs)
         lines.extend(
             [
-                "- `subject_mode` 取值：`character`（默认，角色本人出镜）或 `scene_only`（纯风景、静物、美食、无人物画面）。",
-                "- `aspect_ratio` 可选：`2:3` / `3:2` / `1:1` / `3:4` / `4:3` / `9:16` / `16:9`，不写则跟随默认尺寸；如需补充本图特有排除项可加 `negative_prompt=\"...\"`。",
+                "[标签语法]",
+                "- 位置与结构：在全部可见正文彻底结束后另起一行输出（每轮最多 1 个，禁止夹在正文中）：",
+                '  `<auto_illust subject_mode="character" aspect_ratio="2:3">英文画面标签</auto_illust>`',
+                "- 可选属性：",
+                "  - `subject_mode`：`character`（默认，角色出镜）或 `scene_only`（纯风景、静物、美食等无人物画面）；",
+                "  - `aspect_ratio`：`2:3` / `3:2` / `1:1` / `3:4` / `4:3` / `9:16` / `16:9`（省略则跟随默认尺寸）；",
+                "  - `negative_prompt`：补充本图特有的英文排除标签（逗号分隔）。",
             ]
         )
 
         if is_nai5:
             lines.append(
-                "- 后端为 NovelAI Diffusion V5：标签须使用英文逗号分隔；权重请用 NAI 原生语法 `1.3::tag::` / `-2::tag::`（不要使用 `(tag:1.3)` 旧括号语法），不要额外写画质堆砌串或画风词。"
+                "- 提示词写法：后端为 NovelAI Diffusion V5，须用英文逗号分隔标签，贴合本轮实际时段光线、环境、当前衣着/身体状态与镜头视角构图（自拍视角写明 `selfie`）；权重使用原生 `1.3::tag::` / `-2::tag::`（禁用 `(tag:1.3)` 旧括号语法），不写中文句式，不堆砌画质串或画风词。"
             )
         else:
             lines.append(
-                "- 标签须使用英文逗号分隔的 NovelAI/Danbooru 标签（描绘构图、姿势、穿搭、环境与光影），不要输出中文长句或多余画质堆砌词。"
+                "- 提示词写法：须用英文逗号分隔的 NovelAI/Danbooru 标签刻画镜头视角、姿势神态、当前衣着状态与环境光影，自拍视角写明 `selfie`，不写中文句式，不堆砌多余画质或画风词。"
             )
 
         if eff["fixed_prompt_mode"] == "guide" and eff["fixed_prompt"]:
             lines.append(
-                f"- 角色固定外貌参考（当前为工具引导模式：仅当角色正面/半身清晰出镜时按镜头酌情选用，背影/局部特写/纯景勿硬套）：{eff['fixed_prompt']}"
+                f"- 角色外貌参考：按当前镜头可见部位酌情取用（背影、局部特写或 `scene_only` 勿硬套）：{eff['fixed_prompt']}"
             )
 
         if settings.enable_multi_char and multi_char_supported:
             lines.append(
-                "- 多人同框时可在 `<auto_illust>` 内使用最多 6 个 `<char x=\"0.3\" y=\"0.5\">单角色外貌动作标签</char>` 分槽描述各角色与横纵站位（0.0~1.0），`<auto_illust>` 其余部分只写人数、构图、环境和光影。"
+                '- 多人分区：多人同框可在标签体内使用最多 6 个 `<char x="0.3" y="0.5">单角色外貌动作标签</char>`（`x`/`y` 为 0.0~1.0 横纵站位），槽外仅写人数、构图、环境与光影。'
             )
-
-    if settings.custom_scene_guidance:
-        lines.append(f"- 额外偏好：{settings.custom_scene_guidance}")
 
     return "\n".join(lines)
 
@@ -403,7 +429,8 @@ def compose_nai_request(
     session_key: str = "",
 ) -> dict[str, Any]:
     """Build a request dict compatible with NAIImageCompanionExtensionAPI.generate_for_companion."""
-    eff = resolve_effective_prefs(settings, companion_prefs)
+    is_selfie = bool(_SELFIE_TAG_RE.search(illust.prompt or ""))
+    eff = resolve_effective_prefs(settings, companion_prefs, is_selfie=is_selfie)
 
     use_multi_char = bool(
         settings.enable_multi_char
@@ -435,6 +462,7 @@ def compose_nai_request(
         "workflow_kind": "text2img",
         "source": "auto_illust",
         "preserve_source_style": False,
+        "allow_fallback_references": (illust.mode == "character" and not use_multi_char),
     }
     if ratio:
         req["ratio"] = ratio
@@ -445,8 +473,8 @@ def compose_nai_request(
             {"prompt": c["prompt"], "x": c["x"], "y": c["y"]}
             for c in illust.characters[:MAX_MULTI_CHARS]
         ]
-    # Avoid double character template injection when companion fixed prompt is active or scene_only.
-    if eff["source"] == "companion" or bool(settings.character_fixed_prompt) or illust.mode == "scene_only":
+    # Avoid double character template injection when an effective fixed prompt is active or scene_only.
+    if bool(eff["fixed_prompt"]) or illust.mode == "scene_only":
         req["character_source"] = "companion"
 
     return req
@@ -545,7 +573,7 @@ class AutoIllustTracker:
             return False, "daily_limit_reached"
 
         if settings.cooldown_turns > 0 and state.last_illust_turn is not None:
-            if (state.turn_index - state.last_illust_turn) < settings.cooldown_turns:
+            if (state.turn_index - state.last_illust_turn) <= settings.cooldown_turns:
                 return False, "cooldown_turns"
 
         if settings.cooldown_seconds > 0 and state.last_illust_ts is not None:
@@ -637,6 +665,11 @@ def _append_marker_to_msg(msg: dict[str, Any], marker: str) -> bool:
     return False
 
 
+def _normalize_for_match(text: str) -> str:
+    stripped = _PC_META_BLOCK_RE.sub("", text or "")
+    return " ".join(stripped.split()).strip()
+
+
 def append_sent_marker_to_history(
     history: list[dict[str, Any]],
     *,
@@ -648,7 +681,7 @@ def append_sent_marker_to_history(
     if not isinstance(history, list) or not history:
         return False
 
-    needle = reply_text.strip()
+    norm_needle = _normalize_for_match(reply_text)
     start = max(0, len(history) - max(1, max_scan))
     latest_assistant: dict[str, Any] | None = None
 
@@ -658,13 +691,11 @@ def append_sent_marker_to_history(
             continue
         if latest_assistant is None:
             latest_assistant = msg
-        if needle:
-            msg_text = _extract_msg_text(msg).strip()
-            if msg_text and (needle in msg_text or msg_text in needle):
+        if norm_needle:
+            norm_msg = _normalize_for_match(_extract_msg_text(msg))
+            if norm_msg and (norm_needle in norm_msg or norm_msg in norm_needle):
                 return _append_marker_to_msg(msg, marker)
 
-    if latest_assistant is None:
-        return False
-    if needle and marker in _extract_msg_text(latest_assistant):
+    if norm_needle or latest_assistant is None:
         return False
     return _append_marker_to_msg(latest_assistant, marker)

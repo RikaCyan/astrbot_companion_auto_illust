@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import json
 from pathlib import Path
@@ -343,10 +344,6 @@ class AutoIllustPlugin(Star):
                 if image_path:
                     chain.append(Image.fromFileSystem(image_path))
                     self.tracker.stats["sent_inline"] += 1
-                    if text_preview:
-                        self._sync_runner_assistant_message(
-                            umo, f"{text_preview}\n{HISTORY_SENT_MARKER}"
-                        )
                     await self._record_sent_marker_in_history(umo, text_preview)
                 else:
                     self.tracker.release(umo, reservation)
@@ -361,6 +358,15 @@ class AutoIllustPlugin(Star):
         except Exception:
             logger.exception("[AutoIllust] on_decorating_result 处理异常")
 
+    @staticmethod
+    def _session_lock(umo: str) -> Any:
+        try:
+            from astrbot.core.utils.session_lock import session_lock_manager
+
+            return session_lock_manager.acquire_lock(umo)
+        except Exception:
+            return contextlib.nullcontext()
+
     async def _record_sent_marker_in_history(self, umo: str, reply_text: str) -> bool:
         """Persist ``[已生成配图并发送]`` on the matching assistant turn in ConversationManager."""
         conv_mgr = getattr(self.context, "conversation_manager", None)
@@ -368,32 +374,37 @@ class AutoIllustPlugin(Star):
             return False
 
         for attempt in range(2):
+            need_retry = False
             try:
-                cid = await conv_mgr.get_curr_conversation_id(umo)
-                if not cid:
-                    return False
-                conv = await conv_mgr.get_conversation(umo, cid, create_if_not_exists=False)
-                if conv is None or not getattr(conv, "history", None):
-                    if attempt == 0:
-                        await asyncio.sleep(0.3)
-                        continue
-                    return False
+                async with self._session_lock(umo):
+                    cid = await conv_mgr.get_curr_conversation_id(umo)
+                    if not cid:
+                        return False
+                    conv = await conv_mgr.get_conversation(umo, cid, create_if_not_exists=False)
+                    if conv is None or not getattr(conv, "history", None):
+                        if attempt == 0:
+                            need_retry = True
+                        else:
+                            return False
+                    else:
+                        raw_history = conv.history
+                        history = json.loads(raw_history) if isinstance(raw_history, str) else list(raw_history)
+                        if not isinstance(history, list):
+                            return False
 
-                raw_history = conv.history
-                history = json.loads(raw_history) if isinstance(raw_history, str) else list(raw_history)
-                if not isinstance(history, list):
-                    return False
-
-                if append_sent_marker_to_history(history, reply_text=reply_text):
-                    await conv_mgr.update_conversation(umo, cid, history=history)
-                    return True
-                if attempt == 0 and reply_text:
-                    await asyncio.sleep(0.3)
-                    continue
-                return False
+                        if append_sent_marker_to_history(history, reply_text=reply_text):
+                            await conv_mgr.update_conversation(umo, cid, history=history)
+                            return True
+                        if attempt == 0 and reply_text:
+                            need_retry = True
+                        else:
+                            return False
             except Exception as exc:
                 logger.warning("[AutoIllust] 写入配图历史标记失败：%s", exc)
                 return False
+
+            if need_retry:
+                await asyncio.sleep(0.3)
         return False
 
     async def _generate_image(self, ext_api: Any, nai_req: dict[str, Any]) -> str:

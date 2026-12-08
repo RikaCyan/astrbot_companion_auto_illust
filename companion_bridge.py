@@ -87,6 +87,8 @@ def resolve_nai_extension_api(context: Any) -> tuple[Any, dict[str, Any]]:
                 status = raw
         except Exception:
             status = {}
+    if status.get("enabled") is False or status.get("credential_configured") is False:
+        return None, status
     return ext_api, status
 
 
