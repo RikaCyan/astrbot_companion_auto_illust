@@ -1,0 +1,20 @@
+name: astrbot_plugin_auto_illust
+display_name: 单轮场景自动配图
+author: RikaCyan
+license: MIT
+version: v1.0.0
+repo: https://github.com/RikaCyan/astrbot_plugin_auto_illust
+desc: 单轮对话隐藏标签自主场景配图：仅需 1 次主模型调用即可由 AI 自主判断画面感并静默衔接 NAI 生图（可选联动陪伴插件角色固定词与负面策略）。
+help: |
+  自动配图指令：
+  - /自动配图 状态：查看当前会话开关、冷却、今日用量与联动状态
+  - /自动配图 开启：在当前会话临时启用自动配图
+  - /自动配图 关闭：在当前会话临时关闭自动配图
+  - /自动配图 重置冷却：清空当前会话的轮次与时间冷却
+category: AI 增强
+tags:
+  - 配图
+  - 生图
+  - NovelAI
+  - 陪伴联动
+astrbot_version: ">=4.27.2"

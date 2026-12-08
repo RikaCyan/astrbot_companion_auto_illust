@@ -1,0 +1,119 @@
+{
+  "enabled": {
+    "description": "启用单轮场景自动配图",
+    "type": "bool",
+    "default": true,
+    "hint": "总开关。关闭后不再向主对话注入配图协议，也不处理配图标签。"
+  },
+  "private_enabled": {
+    "description": "私聊启用",
+    "type": "bool",
+    "default": true,
+    "hint": "允许在私聊会话中自主判断并触发场景配图。"
+  },
+  "group_enabled": {
+    "description": "群聊启用",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭，避免在群聊中频繁插图；开启后受冷却与每日上限约束。"
+  },
+  "delivery_mode": {
+    "description": "图片发送方式",
+    "type": "string",
+    "options": ["async_followup", "attach_inline"],
+    "default": "async_followup",
+    "hint": "async_followup：先立即发出文字回复，后台静默出图后补发（推荐，不卡回复）；attach_inline：等待出图完成后与文字合并发出。"
+  },
+  "probability": {
+    "description": "触发概率门控 (0.0 - 1.0)",
+    "type": "float",
+    "default": 1.0,
+    "hint": "当模型输出配图标签且通过冷却与额度检查后，再按该概率决定是否实际调用生图。1.0 表示只要模型判断值得配图就画。"
+  },
+  "cooldown_turns": {
+    "description": "同会话最小间隔轮数",
+    "type": "int",
+    "default": 3,
+    "hint": "同一会话两次自动配图之间至少间隔的普通对话轮数；0 表示不限制轮数。"
+  },
+  "cooldown_seconds": {
+    "description": "同会话最小冷却秒数",
+    "type": "int",
+    "default": 180,
+    "hint": "同一会话两次自动配图之间至少间隔的秒数；0 表示不限制时间。"
+  },
+  "daily_limit": {
+    "description": "每会话每日自动配图上限",
+    "type": "int",
+    "default": 8,
+    "hint": "单个会话每天最多自动配图张数；0 或 -1 表示不限。"
+  },
+  "sync_companion_settings": {
+    "description": "联动「我会永远陪着你」角色固定词与负面词策略",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，若安装了陪伴插件且当前会话已绑定角色，自动同步其固定词、注入方式与负面策略，并在已调用正规生图工具时自动跳过。"
+  },
+  "fixed_prompt_mode": {
+    "description": "固定提示词注入方式（独立/兜底）",
+    "type": "string",
+    "options": ["prepend", "guide"],
+    "default": "prepend",
+    "hint": "未联动陪伴插件时生效：prepend=后台自动拼入角色固定词；guide=写入协议让模型按镜头视角按需选用。"
+  },
+  "apply_fixed_prompt_only_for_character": {
+    "description": "仅含角色画面附加固定词",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，纯风景或纯静物（scene_only）画面不会强制拼入角色外观固定词。"
+  },
+  "character_fixed_prompt": {
+    "description": "角色固定外观提示词（独立/兜底）",
+    "type": "text",
+    "default": "",
+    "hint": "未安装陪伴插件或陪伴插件未填固定词时作为兜底使用（英文标签，逗号分隔）。"
+  },
+  "negative_mode": {
+    "description": "NAI 负面提示词策略（独立/兜底）",
+    "type": "string",
+    "options": ["merge", "replace"],
+    "default": "merge",
+    "hint": "merge=保留 NAI 插件默认负面词并合并额外排除项；replace=用配置及单次负面词替换 NAI 插件默认负面词。"
+  },
+  "negative_prompt": {
+    "description": "额外负面提示词（独立/兜底）",
+    "type": "text",
+    "default": "",
+    "hint": "未联动陪伴插件或补充额外排除项时生效（英文标签，逗号分隔）。"
+  },
+  "default_ratio": {
+    "description": "默认画面比例（可选）",
+    "type": "string",
+    "options": ["", "2:3", "3:2", "1:1", "3:4", "4:3", "9:16", "16:9"],
+    "default": "",
+    "hint": "留空则跟随 NAI 生图插件默认尺寸；模型在标签中显式指定 ratio 时优先使用模型指定。"
+  },
+  "enable_multi_char": {
+    "description": "允许 NAI 多角色分区语法",
+    "type": "bool",
+    "default": true,
+    "hint": "当 NAI 插件声明支持多角色坐标时，允许模型在同框场景中使用 <char x=\"...\" y=\"...\"> 分槽语法。"
+  },
+  "custom_scene_guidance": {
+    "description": "附加配图时机偏好（可选）",
+    "type": "text",
+    "default": "",
+    "hint": "可选静态补充说明（如偏爱哪些氛围或避免哪些画面）。仅包含静态文案，不会破坏 Prompt 缓存。"
+  },
+  "admin_only_commands": {
+    "description": "仅管理员可执行 /自动配图 指令",
+    "type": "bool",
+    "default": false
+  },
+  "debug": {
+    "description": "输出调试日志",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后在 AstrBot 日志输出协议注入、标签提取、门控跳过原因与 NAI 调用结果。"
+  }
+}
