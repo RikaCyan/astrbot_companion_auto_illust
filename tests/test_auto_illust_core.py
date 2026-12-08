@@ -12,10 +12,12 @@ if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
 from auto_illust_core import (  # noqa: E402
+    HISTORY_SENT_MARKER,
     PROTOCOL_MARKER,
     AutoIllustSettings,
     AutoIllustTracker,
     IllustRequest,
+    append_sent_marker_to_history,
     build_system_instruction,
     compose_nai_request,
     extract_and_strip_illust,
@@ -32,7 +34,7 @@ class TestTagParsing(unittest.TestCase):
     def test_single_character_and_attrs(self) -> None:
         raw = (
             "窗外下起了小雨，我端着热可可坐在飘窗边。\n"
-            '<auto_illust mode="character" ratio="2:3" neg="umbrella, crowd">'
+            '<auto_illust subject_mode="character" aspect_ratio="2:3" negative_prompt="umbrella, crowd">'
             "1girl, sitting by window, warm mug, rainy night, soft lighting"
             "</auto_illust>"
         )
@@ -50,10 +52,10 @@ class TestTagParsing(unittest.TestCase):
         )
         self.assertEqual(req.characters, ())
 
-    def test_companion_tool_attribute_aliases(self) -> None:
+    def test_legacy_short_aliases_ignored(self) -> None:
         raw = (
             "夕阳把海面染成了橘色。\n"
-            '<auto_illust subject_mode="scene_only" aspect_ratio="16:9" negative_prompt="text, watermark">'
+            '<auto_illust mode="scene_only" ratio="16:9" neg="text, watermark">'
             "sunset ocean, golden light, waves"
             "</auto_illust>"
         )
@@ -61,16 +63,17 @@ class TestTagParsing(unittest.TestCase):
         self.assertTrue(found)
         self.assertEqual(cleaned, "夕阳把海面染成了橘色。")
         assert req is not None
-        self.assertEqual(req.mode, "scene_only")
-        self.assertEqual(req.ratio, "16:9")
-        self.assertEqual(req.negative, "text, watermark")
+        # Only canonical subject_mode / aspect_ratio / negative_prompt are accepted
+        self.assertEqual(req.mode, "character")
+        self.assertEqual(req.ratio, "")
+        self.assertEqual(req.negative, "")
         self.assertEqual(req.prompt, "sunset ocean, golden light, waves")
 
     def test_scene_only_and_dangling_tail_cleanup(self) -> None:
         raw = (
             "桌上刚煮好的咖喱饭正冒着热气。\n\n"
-            '<auto_illust mode="scene_only" ratio="16:9">japanese curry rice, steam, wooden table, warm indoor light</auto_illust>\n'
-            "<auto_illust mode=\"character\">truncated_part"
+            '<auto_illust subject_mode="scene_only" aspect_ratio="16:9">japanese curry rice, steam, wooden table, warm indoor light</auto_illust>\n'
+            '<auto_illust subject_mode="character">truncated_part'
         )
         cleaned, req, found = extract_and_strip_illust(raw)
         self.assertTrue(found)
@@ -80,7 +83,7 @@ class TestTagParsing(unittest.TestCase):
         self.assertEqual(req.ratio, "16:9")
 
     def test_unclosed_tag_only_still_stripped(self) -> None:
-        raw = "夜风很舒服呢。\n<auto_illust mode=\"character\">1girl, night breeze"
+        raw = '夜风很舒服呢。\n<auto_illust subject_mode="character">1girl, night breeze'
         cleaned, req, found = extract_and_strip_illust(raw)
         self.assertTrue(found)
         self.assertEqual(cleaned, "夜风很舒服呢。")
@@ -89,7 +92,7 @@ class TestTagParsing(unittest.TestCase):
     def test_multi_char_sanitization_and_cap(self) -> None:
         raw = (
             "一起逛夜市啦！\n"
-            "<auto_illust ratio='3:2'>"
+            "<auto_illust aspect_ratio='3:2'>"
             "2people, night market, lantern light, bokeh\n"
             '<char x="true" y="nan">1girl, smiling, holding takoyaki</char>\n'
             '<char x="-0.5" y="1.8">1boy, casual jacket, looking at her</char>\n'
@@ -104,6 +107,7 @@ class TestTagParsing(unittest.TestCase):
         self.assertTrue(found)
         self.assertEqual(cleaned, "一起逛夜市啦！")
         assert req is not None
+        self.assertEqual(req.ratio, "3:2")
         self.assertEqual(req.prompt, "2people, night market, lantern light, bokeh")
         self.assertEqual(len(req.characters), 6)
         # bool/NaN/Inf fall back to default_x / 0.5, out-of-range clamped to [0, 1]
@@ -166,6 +170,11 @@ class TestPromptAndRequestComposition(unittest.TestCase):
         )
         self.assertEqual(slim_a, slim_b)
         self.assertIn(PROTOCOL_MARKER, slim_a)
+        # Shared complete judgment & restraint rules are preserved in slim mode
+        self.assertIn("极具画面感", slim_a)
+        self.assertIn("注意克制", slim_a)
+        self.assertIn("严禁在可见正文里提及该标签", slim_a)
+        # Syntax rules defer to companion_v2_image_generate instead of duplicating
         self.assertIn("companion_v2_image_generate", slim_a)
         self.assertIn("subject_mode", slim_a)
         self.assertIn("aspect_ratio", slim_a)
@@ -325,6 +334,44 @@ class TestTrackerAndBridge(unittest.TestCase):
         self.assertTrue(request_has_companion_image_tool(req_with))
         self.assertFalse(request_has_companion_image_tool(req_without))
         self.assertFalse(request_has_companion_image_tool(SimpleNamespace()))
+
+    def test_append_sent_marker_to_history(self) -> None:
+        history = [
+            {"role": "user", "content": "窗外风景好美"},
+            {"role": "assistant", "content": "晚霞把整个阳台都染红了呢。"},
+            {"role": "user", "content": "你在干嘛"},
+        ]
+        changed = append_sent_marker_to_history(
+            history, reply_text="晚霞把整个阳台都染红了呢。"
+        )
+        self.assertTrue(changed)
+        self.assertEqual(
+            history[1]["content"],
+            f"晚霞把整个阳台都染红了呢。\n{HISTORY_SENT_MARKER}",
+        )
+        # Idempotent
+        self.assertFalse(
+            append_sent_marker_to_history(
+                history, reply_text="晚霞把整个阳台都染红了呢。"
+            )
+        )
+
+        mm_history = [
+            {"role": "user", "content": "看看咖啡"},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "刚拉好花的拿铁~"}],
+            },
+        ]
+        self.assertTrue(append_sent_marker_to_history(mm_history, reply_text="刚拉好花的拿铁~"))
+        self.assertEqual(
+            mm_history[1]["content"][0]["text"],
+            f"刚拉好花的拿铁~\n{HISTORY_SENT_MARKER}",
+        )
+        self.assertFalse(append_sent_marker_to_history([], reply_text="x"))
+        self.assertFalse(
+            append_sent_marker_to_history([{"role": "user", "content": "hi"}], reply_text="")
+        )
 
 
 if __name__ == "__main__":

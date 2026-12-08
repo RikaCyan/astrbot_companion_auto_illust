@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +27,12 @@ try:
     importlib.reload(_core_mod)
     importlib.reload(_bridge_mod)
     from .auto_illust_core import (
+        HISTORY_SENT_MARKER,
         PROTOCOL_MARKER,
         AutoIllustSettings,
         AutoIllustTracker,
         IllustRequest,
+        append_sent_marker_to_history,
         build_system_instruction,
         compose_nai_request,
         extract_and_strip_illust,
@@ -46,10 +49,12 @@ try:
     )
 except ImportError:  # pragma: no cover
     from auto_illust_core import (  # type: ignore[no-redef]
+        HISTORY_SENT_MARKER,
         PROTOCOL_MARKER,
         AutoIllustSettings,
         AutoIllustTracker,
         IllustRequest,
+        append_sent_marker_to_history,
         build_system_instruction,
         compose_nai_request,
         extract_and_strip_illust,
@@ -338,18 +343,58 @@ class AutoIllustPlugin(Star):
                 if image_path:
                     chain.append(Image.fromFileSystem(image_path))
                     self.tracker.stats["sent_inline"] += 1
+                    if text_preview:
+                        self._sync_runner_assistant_message(
+                            umo, f"{text_preview}\n{HISTORY_SENT_MARKER}"
+                        )
+                    await self._record_sent_marker_in_history(umo, text_preview)
                 else:
                     self.tracker.release(umo, reservation)
                     self.tracker.stats["failed_silent"] += 1
                 return
 
             task = asyncio.create_task(
-                self._async_followup_send(event, umo, ext_api, nai_req, reservation)
+                self._async_followup_send(event, umo, ext_api, nai_req, reservation, text_preview)
             )
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
         except Exception:
             logger.exception("[AutoIllust] on_decorating_result 处理异常")
+
+    async def _record_sent_marker_in_history(self, umo: str, reply_text: str) -> bool:
+        """Persist ``[已生成配图并发送]`` on the matching assistant turn in ConversationManager."""
+        conv_mgr = getattr(self.context, "conversation_manager", None)
+        if conv_mgr is None:
+            return False
+
+        for attempt in range(2):
+            try:
+                cid = await conv_mgr.get_curr_conversation_id(umo)
+                if not cid:
+                    return False
+                conv = await conv_mgr.get_conversation(umo, cid, create_if_not_exists=False)
+                if conv is None or not getattr(conv, "history", None):
+                    if attempt == 0:
+                        await asyncio.sleep(0.3)
+                        continue
+                    return False
+
+                raw_history = conv.history
+                history = json.loads(raw_history) if isinstance(raw_history, str) else list(raw_history)
+                if not isinstance(history, list):
+                    return False
+
+                if append_sent_marker_to_history(history, reply_text=reply_text):
+                    await conv_mgr.update_conversation(umo, cid, history=history)
+                    return True
+                if attempt == 0 and reply_text:
+                    await asyncio.sleep(0.3)
+                    continue
+                return False
+            except Exception as exc:
+                logger.warning("[AutoIllust] 写入配图历史标记失败：%s", exc)
+                return False
+        return False
 
     async def _generate_image(self, ext_api: Any, nai_req: dict[str, Any]) -> str:
         try:
@@ -378,6 +423,7 @@ class AutoIllustPlugin(Star):
         ext_api: Any,
         nai_req: dict[str, Any],
         reservation: dict[str, Any],
+        reply_text: str = "",
     ) -> None:
         try:
             await asyncio.sleep(0.6)
@@ -402,6 +448,7 @@ class AutoIllustPlugin(Star):
 
             if sent:
                 self.tracker.stats["sent_followup"] += 1
+                await self._record_sent_marker_in_history(umo, reply_text)
                 if self.settings.debug:
                     logger.info("[AutoIllust] 异步补图发送成功 session=%s path=%s", umo, image_path)
             else:

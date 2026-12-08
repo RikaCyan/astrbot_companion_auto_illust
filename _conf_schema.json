@@ -91,7 +91,7 @@
     "type": "string",
     "options": ["", "2:3", "3:2", "1:1", "3:4", "4:3", "9:16", "16:9"],
     "default": "",
-    "hint": "留空则跟随 NAI 生图插件默认尺寸；模型在标签中显式指定 ratio 时优先使用模型指定。"
+    "hint": "留空则跟随 NAI 生图插件默认尺寸；模型在标签中显式指定 aspect_ratio 时优先使用模型指定。"
   },
   "enable_multi_char": {
     "description": "允许 NAI 多角色分区语法",

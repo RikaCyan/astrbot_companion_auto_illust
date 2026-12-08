@@ -11,6 +11,7 @@ import re
 from typing import Any, Callable, Mapping
 
 PROTOCOL_MARKER = "<!-- auto_illust_protocol -->"
+HISTORY_SENT_MARKER = "[已生成配图并发送]"
 
 VALID_RATIOS = frozenset({"2:3", "3:2", "1:1", "3:4", "4:3", "9:16", "16:9"})
 VALID_MODES = frozenset({"character", "scene_only"})
@@ -201,20 +202,15 @@ class IllustRequest:
 
 def _parse_single_illust_block(raw_attrs: str, body: str) -> IllustRequest | None:
     attrs = _parse_attrs(raw_attrs)
-    mode = (attrs.get("subject_mode") or attrs.get("mode") or "character").strip().casefold()
+    mode = attrs.get("subject_mode", "character").strip().casefold()
     if mode not in VALID_MODES:
         mode = "character"
 
-    ratio = (attrs.get("aspect_ratio") or attrs.get("ratio") or "").strip()
+    ratio = attrs.get("aspect_ratio", "").strip()
     if ratio not in VALID_RATIOS:
         ratio = ""
 
-    negative = (
-        attrs.get("negative_prompt")
-        or attrs.get("neg")
-        or attrs.get("negative")
-        or ""
-    ).strip()
+    negative = attrs.get("negative_prompt", "").strip()
 
     raw_chars: list[tuple[str, str | None, str | None]] = []
     for char_match in _CHAR_BLOCK_RE.finditer(body or ""):
@@ -346,57 +342,51 @@ def build_system_instruction(
     companion_tool_present: bool = False,
 ) -> str:
     """Build a deterministic, cache-safe static protocol block for the main LLM."""
-    if companion_tool_present:
-        lines = [
-            PROTOCOL_MARKER,
-            "【单轮场景自动配图（轻量标签通道）】",
-            '- 普通闲聊极具画面感且未调用生图工具时，可在回复最末尾另起一行静默附带：'
-            ' `<auto_illust subject_mode="character" aspect_ratio="2:3">prompt</auto_illust>`。',
-            "- 属性（`subject_mode` / `aspect_ratio` / `negative_prompt`，均可选）及提示词写法、V5 权重、角色外貌与负面策略完全沿用本轮 `companion_v2_image_generate` 工具声明。",
-        ]
-        if settings.enable_multi_char and multi_char_supported:
-            lines.append(
-                "- 多人同框可在标签内用 `<char x=\"0.3\" y=\"0.5\">单角色标签</char>`（最多 6 个，规则同工具的 `characters`）。"
-            )
-        lines.append(
-            "- 保持克制，严禁在可见正文中提及标签或提前承诺发图。"
-        )
-        if settings.custom_scene_guidance:
-            lines.append(f"- 额外偏好：{settings.custom_scene_guidance}")
-        return "\n".join(lines)
-
-    eff = resolve_effective_prefs(settings, companion_prefs)
-
     lines = [
         PROTOCOL_MARKER,
         "【单轮场景自动配图协议（仅在自然聊天适合插图时使用）】",
         "- 在普通聊天中，如果本轮你的回复本身**极具画面感**（例如具体的日常动作、美食/饮品、窗外光影风景、穿搭细节或有氛围的互动瞬间），"
         "且**本轮你没有调用任何生图/改图工具**，可以在回复文本的**最末尾**另起一行附带一个隐藏标签：",
-        '  <auto_illust mode="character" ratio="2:3">英文逗号分隔的画面标签</auto_illust>',
+        '  <auto_illust subject_mode="character" aspect_ratio="2:3">英文逗号分隔的画面标签</auto_illust>',
         "- 注意克制：普通闲聊、问答、干聊、严肃讨论或连续几轮对话不要附带；不确定是否需要时宁可不写。",
         "- **严禁在可见正文里提及该标签或提前承诺“我发张图给你看/拍给你看”**——系统会在发送前自动剥离标签并后台决定是否补发图片，即使跳过或生图失败正文也必须自然完整。",
-        "- `mode` 取值：`character`（默认，角色本人出镜）或 `scene_only`（纯风景、静物、美食、无人物画面）。",
-        "- `ratio` 可选：`2:3` / `3:2` / `1:1` / `3:4` / `4:3` / `9:16` / `16:9`，不写则跟随默认尺寸；如需补充本图特有排除项可加 `neg=\"...\"`。",
     ]
 
-    if is_nai5:
+    if companion_tool_present:
         lines.append(
-            "- 后端为 NovelAI Diffusion V5：标签须使用英文逗号分隔；权重请用 NAI 原生语法 `1.3::tag::` / `-2::tag::`（不要使用 `(tag:1.3)` 旧括号语法），不要额外写画质堆砌串或画风词。"
+            "- 属性（`subject_mode` / `aspect_ratio` / `negative_prompt`，均可选）及正文提示词写法、NAI V5 原生权重语法、角色外貌参考与负面排除策略，完全沿用本轮已挂载的 `companion_v2_image_generate` 工具声明，无需重复。"
         )
+        if settings.enable_multi_char and multi_char_supported:
+            lines.append(
+                "- 多人同框可在 `<auto_illust>` 内使用最多 6 个 `<char x=\"0.3\" y=\"0.5\">单角色标签</char>`（分区与站位规则同工具的 `characters`）。"
+            )
     else:
-        lines.append(
-            "- 标签须使用英文逗号分隔的 NovelAI/Danbooru 标签（描绘构图、姿势、穿搭、环境与光影），不要输出中文长句或多余画质堆砌词。"
+        eff = resolve_effective_prefs(settings, companion_prefs)
+        lines.extend(
+            [
+                "- `subject_mode` 取值：`character`（默认，角色本人出镜）或 `scene_only`（纯风景、静物、美食、无人物画面）。",
+                "- `aspect_ratio` 可选：`2:3` / `3:2` / `1:1` / `3:4` / `4:3` / `9:16` / `16:9`，不写则跟随默认尺寸；如需补充本图特有排除项可加 `negative_prompt=\"...\"`。",
+            ]
         )
 
-    if eff["fixed_prompt_mode"] == "guide" and eff["fixed_prompt"]:
-        lines.append(
-            f"- 角色固定外貌参考（当前为工具引导模式：仅当角色正面/半身清晰出镜时按镜头酌情选用，背影/局部特写/纯景勿硬套）：{eff['fixed_prompt']}"
-        )
+        if is_nai5:
+            lines.append(
+                "- 后端为 NovelAI Diffusion V5：标签须使用英文逗号分隔；权重请用 NAI 原生语法 `1.3::tag::` / `-2::tag::`（不要使用 `(tag:1.3)` 旧括号语法），不要额外写画质堆砌串或画风词。"
+            )
+        else:
+            lines.append(
+                "- 标签须使用英文逗号分隔的 NovelAI/Danbooru 标签（描绘构图、姿势、穿搭、环境与光影），不要输出中文长句或多余画质堆砌词。"
+            )
 
-    if settings.enable_multi_char and multi_char_supported:
-        lines.append(
-            "- 多人同框时可在 `<auto_illust>` 内使用最多 6 个 `<char x=\"0.3\" y=\"0.5\">单角色外貌动作标签</char>` 分槽描述各角色与横纵站位（0.0~1.0），`<auto_illust>` 其余部分只写人数、构图、环境和光影。"
-        )
+        if eff["fixed_prompt_mode"] == "guide" and eff["fixed_prompt"]:
+            lines.append(
+                f"- 角色固定外貌参考（当前为工具引导模式：仅当角色正面/半身清晰出镜时按镜头酌情选用，背影/局部特写/纯景勿硬套）：{eff['fixed_prompt']}"
+            )
+
+        if settings.enable_multi_char and multi_char_supported:
+            lines.append(
+                "- 多人同框时可在 `<auto_illust>` 内使用最多 6 个 `<char x=\"0.3\" y=\"0.5\">单角色外貌动作标签</char>` 分槽描述各角色与横纵站位（0.0~1.0），`<auto_illust>` 其余部分只写人数、构图、环境和光影。"
+            )
 
     if settings.custom_scene_guidance:
         lines.append(f"- 额外偏好：{settings.custom_scene_guidance}")
@@ -611,3 +601,70 @@ class AutoIllustTracker:
             "remaining_cooldown_seconds": remaining_seconds,
             "stats": dict(self.stats),
         }
+
+
+def _extract_msg_text(msg: Mapping[str, Any]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
+def _append_marker_to_msg(msg: dict[str, Any], marker: str) -> bool:
+    content = msg.get("content")
+    if isinstance(content, str):
+        if marker in content:
+            return False
+        stripped = content.rstrip()
+        msg["content"] = f"{stripped}\n{marker}" if stripped else marker
+        return True
+    if isinstance(content, list):
+        if marker in _extract_msg_text(msg):
+            return False
+        for item in reversed(content):
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                stripped = item["text"].rstrip()
+                item["text"] = f"{stripped}\n{marker}" if stripped else marker
+                return True
+        content.append({"type": "text", "text": marker})
+        return True
+    return False
+
+
+def append_sent_marker_to_history(
+    history: list[dict[str, Any]],
+    *,
+    reply_text: str = "",
+    marker: str = HISTORY_SENT_MARKER,
+    max_scan: int = 8,
+) -> bool:
+    """Append ``[已生成配图并发送]`` to the matching recent assistant history entry."""
+    if not isinstance(history, list) or not history:
+        return False
+
+    needle = reply_text.strip()
+    start = max(0, len(history) - max(1, max_scan))
+    latest_assistant: dict[str, Any] | None = None
+
+    for idx in range(len(history) - 1, start - 1, -1):
+        msg = history[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        if latest_assistant is None:
+            latest_assistant = msg
+        if needle:
+            msg_text = _extract_msg_text(msg).strip()
+            if msg_text and (needle in msg_text or msg_text in needle):
+                return _append_marker_to_msg(msg, marker)
+
+    if latest_assistant is None:
+        return False
+    if needle and marker in _extract_msg_text(latest_assistant):
+        return False
+    return _append_marker_to_msg(latest_assistant, marker)
