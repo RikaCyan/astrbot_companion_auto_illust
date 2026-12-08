@@ -50,6 +50,22 @@ class TestTagParsing(unittest.TestCase):
         )
         self.assertEqual(req.characters, ())
 
+    def test_companion_tool_attribute_aliases(self) -> None:
+        raw = (
+            "夕阳把海面染成了橘色。\n"
+            '<auto_illust subject_mode="scene_only" aspect_ratio="16:9" negative_prompt="text, watermark">'
+            "sunset ocean, golden light, waves"
+            "</auto_illust>"
+        )
+        cleaned, req, found = extract_and_strip_illust(raw)
+        self.assertTrue(found)
+        self.assertEqual(cleaned, "夕阳把海面染成了橘色。")
+        assert req is not None
+        self.assertEqual(req.mode, "scene_only")
+        self.assertEqual(req.ratio, "16:9")
+        self.assertEqual(req.negative, "text, watermark")
+        self.assertEqual(req.prompt, "sunset ocean, golden light, waves")
+
     def test_scene_only_and_dangling_tail_cleanup(self) -> None:
         raw = (
             "桌上刚煮好的咖喱饭正冒着热气。\n\n"
@@ -151,6 +167,9 @@ class TestPromptAndRequestComposition(unittest.TestCase):
         self.assertEqual(slim_a, slim_b)
         self.assertIn(PROTOCOL_MARKER, slim_a)
         self.assertIn("companion_v2_image_generate", slim_a)
+        self.assertIn("subject_mode", slim_a)
+        self.assertIn("aspect_ratio", slim_a)
+        self.assertIn("negative_prompt", slim_a)
         self.assertIn("<char x=", slim_a)
         self.assertIn("偏爱柔和日常光线", slim_a)
         self.assertNotIn("1.3::tag::", slim_a)

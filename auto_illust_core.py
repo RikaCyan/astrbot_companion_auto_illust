@@ -201,15 +201,20 @@ class IllustRequest:
 
 def _parse_single_illust_block(raw_attrs: str, body: str) -> IllustRequest | None:
     attrs = _parse_attrs(raw_attrs)
-    mode = attrs.get("mode", "character").strip().casefold()
+    mode = (attrs.get("subject_mode") or attrs.get("mode") or "character").strip().casefold()
     if mode not in VALID_MODES:
         mode = "character"
 
-    ratio = attrs.get("ratio", "").strip()
+    ratio = (attrs.get("aspect_ratio") or attrs.get("ratio") or "").strip()
     if ratio not in VALID_RATIOS:
         ratio = ""
 
-    negative = (attrs.get("neg") or attrs.get("negative") or "").strip()
+    negative = (
+        attrs.get("negative_prompt")
+        or attrs.get("neg")
+        or attrs.get("negative")
+        or ""
+    ).strip()
 
     raw_chars: list[tuple[str, str | None, str | None]] = []
     for char_match in _CHAR_BLOCK_RE.finditer(body or ""):
@@ -345,16 +350,16 @@ def build_system_instruction(
         lines = [
             PROTOCOL_MARKER,
             "【单轮场景自动配图（轻量标签通道）】",
-            "- 普通闲聊中若回复本身极具画面感、且本轮未调用 `companion_v2_image_generate` 等生图/改图工具，可在回复**最末尾**另起一行静默附带："
-            ' `<auto_illust mode="character" ratio="2:3">提示词</auto_illust>`（纯风景/静物用 `mode="scene_only"`，`ratio`/`neg` 可选）。',
-            "- 标签内的英文提示词写法、NAI V5 原生权重语法、角色外貌固定词参考与负面排除策略直接沿用本轮已挂载的 `companion_v2_image_generate` 工具声明，无需重复。",
+            '- 普通闲聊极具画面感且未调用生图工具时，可在回复最末尾另起一行静默附带：'
+            ' `<auto_illust subject_mode="character" aspect_ratio="2:3">prompt</auto_illust>`。',
+            "- 属性（`subject_mode` / `aspect_ratio` / `negative_prompt`，均可选）及提示词写法、V5 权重、角色外貌与负面策略完全沿用本轮 `companion_v2_image_generate` 工具声明。",
         ]
         if settings.enable_multi_char and multi_char_supported:
             lines.append(
-                "- 多人同框可按工具声明规则在 `<auto_illust>` 内使用 `<char x=\"0.3\" y=\"0.5\">单角色标签</char>`（最多 6 个）。"
+                "- 多人同框可在标签内用 `<char x=\"0.3\" y=\"0.5\">单角色标签</char>`（最多 6 个，规则同工具的 `characters`）。"
             )
         lines.append(
-            "- 保持克制（普通闲聊/问答/连续多轮不写），**严禁在可见正文中提及标签或提前承诺发图**。"
+            "- 保持克制，严禁在可见正文中提及标签或提前承诺发图。"
         )
         if settings.custom_scene_guidance:
             lines.append(f"- 额外偏好：{settings.custom_scene_guidance}")
