@@ -1,4 +1,4 @@
-"""Optional bridges to astrbot_plugin_nai_image and astrbot_plugin_private_companion."""
+"""Bridges to astrbot_plugin_nai_image and astrbot_plugin_private_companion."""
 
 from __future__ import annotations
 
@@ -46,33 +46,35 @@ def request_has_companion_image_tool(req: Any) -> bool:
     return False
 
 
-def resolve_nai_extension_api(context: Any) -> tuple[Any, dict[str, Any]]:
-    """Locate NAIImageCompanionExtensionAPI and its current status snapshot."""
+def _find_registered_star(context: Any, name: str) -> Any:
+    """Locate an activated Star metadata entry by plugin name."""
     if context is None:
-        return None, {}
-
+        return None
     star_meta = None
     getter = getattr(context, "get_registered_star", None)
     if callable(getter):
         try:
-            star_meta = getter("astrbot_plugin_nai_image")
+            star_meta = getter(name)
         except Exception:
             star_meta = None
-
     if star_meta is None:
         all_getter = getattr(context, "get_all_stars", None)
         if callable(all_getter):
             try:
                 for item in all_getter() or ():
-                    if getattr(item, "name", None) == "astrbot_plugin_nai_image":
+                    if getattr(item, "name", None) == name:
                         star_meta = item
                         break
             except Exception:
                 star_meta = None
+    if star_meta is None or getattr(star_meta, "activated", True) is False:
+        return None
+    return star_meta
 
-    if star_meta is not None and getattr(star_meta, "activated", True) is False:
-        return None, {}
 
+def resolve_nai_extension_api(context: Any) -> tuple[Any, dict[str, Any]]:
+    """Locate NAIImageCompanionExtensionAPI and its current status snapshot."""
+    star_meta = _find_registered_star(context, "astrbot_plugin_nai_image")
     star_cls = getattr(star_meta, "star_cls", None) if star_meta is not None else None
     ext_api = getattr(star_cls, "extension_api", None) if star_cls is not None else None
     if ext_api is None or not callable(getattr(ext_api, "generate_for_companion", None)):
@@ -102,6 +104,16 @@ def nai_supports_multi_char(status: dict[str, Any] | None) -> bool:
     )
 
 
+def is_companion_plugin_ready(context: Any) -> bool:
+    """Return True when astrbot_plugin_private_companion is active with initialized runtime."""
+    comp_star = _find_registered_star(context, "astrbot_plugin_private_companion")
+    if comp_star is None:
+        return False
+    star_cls = getattr(comp_star, "star_cls", None)
+    staging = getattr(star_cls, "staging", None)
+    return getattr(staging, "runtime", None) is not None
+
+
 def read_companion_image_prefs(context: Any, event: Any) -> dict[str, Any] | None:
     """Read-only lookup of private_companion's effective image output settings for this turn."""
     if context is None or event is None:
@@ -118,14 +130,8 @@ def read_companion_image_prefs(context: Any, event: Any) -> dict[str, Any] | Non
     if task_context is None:
         return None
 
-    comp_star = None
-    getter = getattr(context, "get_registered_star", None)
-    if callable(getter):
-        try:
-            comp_star = getter("astrbot_plugin_private_companion")
-        except Exception:
-            comp_star = None
-    if comp_star is None or getattr(comp_star, "activated", True) is False:
+    comp_star = _find_registered_star(context, "astrbot_plugin_private_companion")
+    if comp_star is None:
         return None
 
     star_cls = getattr(comp_star, "star_cls", None)

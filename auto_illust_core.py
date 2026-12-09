@@ -1,9 +1,9 @@
-"""Core pure-Python logic for astrbot_plugin_auto_illust."""
+"""Core pure-Python logic for astrbot_companion_auto_illust."""
 
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 import math
 import random
@@ -17,14 +17,13 @@ VALID_RATIOS = frozenset({"2:3", "3:2", "1:1", "3:4", "4:3", "9:16", "16:9"})
 VALID_MODES = frozenset({"character", "scene_only"})
 MAX_MULTI_CHARS = 6
 
-_NAI5_MODEL_RE = re.compile(r"^nai(?:-diffusion)?-?5\b", re.IGNORECASE)
 _ILLUST_BLOCK_RE = re.compile(
     r"<auto_illust(?P<attrs>[^>]*)>(?P<body>[\s\S]*?)</auto_illust>",
     re.IGNORECASE,
 )
 _DANGLING_OPEN_TAG_RE = re.compile(r"<auto_illust\b[\s\S]*?(?=<pc_|$)", re.IGNORECASE)
 _PC_META_BLOCK_RE = re.compile(r"<pc_(?:meta|instr)\b[^>]*>[\s\S]*?</pc_(?:meta|instr)>", re.IGNORECASE)
-_SELFIE_TAG_RE = re.compile(r"\bselfie\b", re.IGNORECASE)
+_SELFIE_TAG_RE = re.compile(r"\bselfie\b|\bself[\s._-]*portrait\b|自拍", re.IGNORECASE)
 _CHAR_BLOCK_RE = re.compile(
     r"<char(?P<attrs>[^>]*)>(?P<body>[\s\S]*?)</char>",
     re.IGNORECASE,
@@ -118,14 +117,9 @@ def merge_csv_tags(*parts: str) -> str:
     return ", ".join(ordered)
 
 
-def is_nai5_model(model_name: Any) -> bool:
-    """Return True when the active NAI model identifier denotes NovelAI Diffusion V5."""
-    return bool(isinstance(model_name, str) and _NAI5_MODEL_RE.match(model_name.strip()))
-
-
 @dataclass(frozen=True)
 class AutoIllustSettings:
-    """Normalized configuration for astrbot_plugin_auto_illust."""
+    """Normalized configuration for astrbot_companion_auto_illust."""
 
     enabled: bool = True
     private_enabled: bool = True
@@ -135,12 +129,6 @@ class AutoIllustSettings:
     cooldown_turns: int = 3
     cooldown_seconds: int = 180
     daily_limit: int = 8
-    sync_companion_settings: bool = True
-    fixed_prompt_mode: str = "prepend"
-    apply_fixed_prompt_only_for_character: bool = True
-    character_fixed_prompt: str = ""
-    negative_mode: str = "merge"
-    negative_prompt: str = ""
     default_ratio: str = ""
     enable_multi_char: bool = True
     custom_scene_guidance: str = ""
@@ -153,14 +141,6 @@ class AutoIllustSettings:
         delivery_mode = _as_str(cfg.get("delivery_mode"), "async_followup").casefold()
         if delivery_mode not in {"async_followup", "attach_inline"}:
             delivery_mode = "async_followup"
-
-        fixed_prompt_mode = _as_str(cfg.get("fixed_prompt_mode"), "prepend").casefold()
-        if fixed_prompt_mode not in {"prepend", "guide"}:
-            fixed_prompt_mode = "prepend"
-
-        negative_mode = _as_str(cfg.get("negative_mode"), "merge").casefold()
-        if negative_mode not in {"merge", "replace"}:
-            negative_mode = "merge"
 
         default_ratio = _as_str(cfg.get("default_ratio"), "")
         if default_ratio not in VALID_RATIOS:
@@ -175,14 +155,6 @@ class AutoIllustSettings:
             cooldown_turns=_as_int(cfg.get("cooldown_turns"), 3, minimum=0, maximum=500),
             cooldown_seconds=_as_int(cfg.get("cooldown_seconds"), 180, minimum=0, maximum=86400),
             daily_limit=_as_int(cfg.get("daily_limit"), 8, minimum=-1, maximum=1000),
-            sync_companion_settings=_as_bool(cfg.get("sync_companion_settings"), True),
-            fixed_prompt_mode=fixed_prompt_mode,
-            apply_fixed_prompt_only_for_character=_as_bool(
-                cfg.get("apply_fixed_prompt_only_for_character"), True
-            ),
-            character_fixed_prompt=_as_str(cfg.get("character_fixed_prompt"), ""),
-            negative_mode=negative_mode,
-            negative_prompt=_as_str(cfg.get("negative_prompt"), ""),
             default_ratio=default_ratio,
             enable_multi_char=_as_bool(cfg.get("enable_multi_char"), True),
             custom_scene_guidance=_as_str(cfg.get("custom_scene_guidance"), ""),
@@ -285,61 +257,38 @@ def extract_and_strip_illust(text: str) -> tuple[str, IllustRequest | None, bool
     return strip_illust_tags(text), parsed, True
 
 
-def resolve_effective_prefs(
-    settings: AutoIllustSettings,
-    companion_prefs: Mapping[str, Any] | None,
+def resolve_companion_image_policy(
+    companion_prefs: Mapping[str, Any],
     *,
     is_selfie: bool = False,
 ) -> dict[str, Any]:
-    """Resolve effective fixed-prompt and negative-prompt policy with optional companion linkage."""
-    use_companion = settings.sync_companion_settings and isinstance(companion_prefs, Mapping)
-    if use_companion:
-        fixed_mode = str(companion_prefs.get("fixed_prompt_mode") or settings.fixed_prompt_mode).strip().casefold()
-        if fixed_mode not in {"prepend", "guide"}:
-            fixed_mode = settings.fixed_prompt_mode
+    """Resolve effective fixed-prompt and negative-prompt policy from private_companion."""
+    fixed_mode = str(companion_prefs.get("fixed_prompt_mode") or "prepend").strip().casefold()
+    if fixed_mode not in {"prepend", "guide"}:
+        fixed_mode = "prepend"
 
-        only_for_char = _as_bool(
-            companion_prefs.get("apply_fixed_prompt_only_for_character"),
-            settings.apply_fixed_prompt_only_for_character,
+    only_for_char = _as_bool(companion_prefs.get("apply_fixed_prompt_only_for_character"), True)
+    if is_selfie:
+        fixed_prompt = (
+            _as_str(companion_prefs.get("selfie_fixed_prompt"))
+            or _as_str(companion_prefs.get("text2img_fixed_prompt"))
         )
-        if is_selfie:
-            fixed_prompt = (
-                _as_str(companion_prefs.get("selfie_fixed_prompt"))
-                or _as_str(companion_prefs.get("text2img_fixed_prompt"))
-                or settings.character_fixed_prompt
-            )
-            workflow_neg = _as_str(companion_prefs.get("selfie_negative_prompt")) or _as_str(
-                companion_prefs.get("text2img_negative_prompt")
-            )
-        else:
-            fixed_prompt = _as_str(companion_prefs.get("text2img_fixed_prompt")) or settings.character_fixed_prompt
-            workflow_neg = _as_str(companion_prefs.get("text2img_negative_prompt"))
-
-        raw_neg_mode = str(companion_prefs.get("negative_mode") or "safe_default").strip().casefold()
-        if raw_neg_mode == "replace":
-            neg_mode = "replace"
-            base_neg = _as_str(companion_prefs.get("negative_prompt"))
-        elif raw_neg_mode == "merge":
-            neg_mode = "merge"
-            base_neg = merge_csv_tags(
-                workflow_neg,
-                _as_str(companion_prefs.get("negative_prompt")),
-            )
-        else:
-            # safe_default: preserve NAI's own default negative and merge companion's workflow default if customized
-            neg_mode = "merge"
-            base_neg = workflow_neg
-        source = "companion"
     else:
-        fixed_mode = settings.fixed_prompt_mode
-        only_for_char = settings.apply_fixed_prompt_only_for_character
-        fixed_prompt = settings.character_fixed_prompt
-        neg_mode = settings.negative_mode
-        base_neg = settings.negative_prompt
-        source = "standalone"
+        fixed_prompt = _as_str(companion_prefs.get("text2img_fixed_prompt"))
+
+    raw_neg_mode = str(companion_prefs.get("negative_mode") or "safe_default").strip().casefold()
+    role_neg = _as_str(companion_prefs.get("negative_prompt"))
+    if raw_neg_mode == "replace":
+        neg_mode = "replace"
+        base_neg = role_neg
+    elif raw_neg_mode == "merge":
+        neg_mode = "merge"
+        base_neg = role_neg
+    else:
+        neg_mode = "merge"
+        base_neg = ""
 
     return {
-        "source": source,
         "fixed_prompt_mode": fixed_mode,
         "apply_fixed_prompt_only_for_character": only_for_char,
         "fixed_prompt": fixed_prompt,
@@ -351,12 +300,9 @@ def resolve_effective_prefs(
 def build_system_instruction(
     settings: AutoIllustSettings,
     *,
-    companion_prefs: Mapping[str, Any] | None = None,
-    is_nai5: bool = False,
     multi_char_supported: bool = False,
-    companion_tool_present: bool = False,
 ) -> str:
-    """Build a deterministic, cache-safe static protocol block for the main LLM."""
+    """Build a deterministic, cache-safe slim protocol block reusing companion_v2_image_generate."""
     lines = [
         PROTOCOL_MARKER,
         "【单轮场景自动配图协议】",
@@ -370,52 +316,19 @@ def build_system_instruction(
     if settings.custom_scene_guidance:
         lines.append(f"- 额外画面偏好：{settings.custom_scene_guidance}")
 
-    if companion_tool_present:
-        lines.extend(
-            [
-                "[标签语法]",
-                "- 位置与结构：在全部可见正文彻底结束后另起一行输出（每轮最多 1 个，禁止夹在正文中）：",
-                '  `<auto_illust subject_mode="character" aspect_ratio="2:3">prompt</auto_illust>`',
-                "- 参数复用：标签体对应 `companion_v2_image_generate` 的 `prompt`；可选属性 `subject_mode`（仅限 `character` 或 `scene_only`，默认 `character`，不使用 `edit_preserve`）、`aspect_ratio`、`negative_prompt` 的取值，以及英文标签/权重语法、角色外貌取用与负面排除规则，均完全沿用本轮 `companion_v2_image_generate` 工具声明。",
-                "- 画面贴合度：严格贴合本轮实际所处的时段光线、环境、当前衣着/身体状态与自然镜头视角（如主观视线特写、互动近景或环境远景）构图，勿脱离当前动作硬套默认站姿。",
-            ]
+    lines.extend(
+        [
+            "[标签语法]",
+            "- 位置与结构：在全部可见正文彻底结束后另起一行输出（每轮最多 1 个，禁止夹在正文中）：",
+            '  `<auto_illust subject_mode="character" aspect_ratio="2:3">prompt</auto_illust>`',
+            "- 参数复用：标签体对应 `companion_v2_image_generate` 的 `prompt`；可选属性 `subject_mode`（仅限 `character` 或 `scene_only`，默认 `character`，不使用 `edit_preserve`）、`aspect_ratio`、`negative_prompt` 的取值，以及英文标签/权重语法、角色外貌取用与负面排除规则，均完全沿用本轮 `companion_v2_image_generate` 工具声明。",
+            "- 画面贴合度：严格贴合本轮实际所处的时段光线、环境、当前衣着/身体状态与自然镜头视角（如主观视线特写、互动近景或环境远景）构图，勿脱离当前动作硬套默认站姿。",
+        ]
+    )
+    if settings.enable_multi_char and multi_char_supported:
+        lines.append(
+            '- 多人分区（按需）：多人同框可在标签体内使用最多 6 个 `<char x="0.3" y="0.5">单角色标签</char>`（对应工具 `characters` 的坐标与单人描述，槽外仅写人数、构图、环境与光影）。'
         )
-        if settings.enable_multi_char and multi_char_supported:
-            lines.append(
-                '- 多人分区（按需）：多人同框可在标签体内使用最多 6 个 `<char x="0.3" y="0.5">单角色标签</char>`（对应工具 `characters` 的坐标与单人描述，槽外仅写人数、构图、环境与光影）。'
-            )
-    else:
-        eff = resolve_effective_prefs(settings, companion_prefs)
-        lines.extend(
-            [
-                "[标签语法]",
-                "- 位置与结构：在全部可见正文彻底结束后另起一行输出（每轮最多 1 个，禁止夹在正文中）：",
-                '  `<auto_illust subject_mode="character" aspect_ratio="2:3">英文画面标签</auto_illust>`',
-                "- 可选属性：",
-                "  - `subject_mode`：`character`（默认，角色出镜）或 `scene_only`（纯风景、静物、美食等无人物画面）；",
-                "  - `aspect_ratio`：`2:3` / `3:2` / `1:1` / `3:4` / `4:3` / `9:16` / `16:9`（省略则跟随默认尺寸）；",
-                "  - `negative_prompt`：补充本图特有的英文排除标签（逗号分隔）。",
-            ]
-        )
-
-        if is_nai5:
-            lines.append(
-                "- 提示词写法：后端为 NovelAI Diffusion V5，须用英文逗号分隔标签，贴合本轮实际时段光线、环境、当前衣着/身体状态与镜头视角构图（自拍视角写明 `selfie`）；权重使用原生 `1.3::tag::` / `-2::tag::`（禁用 `(tag:1.3)` 旧括号语法），不写中文句式，不堆砌画质串或画风词。"
-            )
-        else:
-            lines.append(
-                "- 提示词写法：须用英文逗号分隔的 NovelAI/Danbooru 标签刻画镜头视角、姿势神态、当前衣着状态与环境光影，自拍视角写明 `selfie`，不写中文句式，不堆砌多余画质或画风词。"
-            )
-
-        if eff["fixed_prompt_mode"] == "guide" and eff["fixed_prompt"]:
-            lines.append(
-                f"- 角色外貌参考：按当前镜头可见部位酌情取用（背影、局部特写或 `scene_only` 勿硬套）：{eff['fixed_prompt']}"
-            )
-
-        if settings.enable_multi_char and multi_char_supported:
-            lines.append(
-                '- 多人分区：多人同框可在标签体内使用最多 6 个 `<char x="0.3" y="0.5">单角色外貌动作标签</char>`（`x`/`y` 为 0.0~1.0 横纵站位），槽外仅写人数、构图、环境与光影。'
-            )
 
     return "\n".join(lines)
 
@@ -424,13 +337,13 @@ def compose_nai_request(
     illust: IllustRequest,
     settings: AutoIllustSettings,
     *,
-    companion_prefs: Mapping[str, Any] | None = None,
+    companion_prefs: Mapping[str, Any],
     multi_char_supported: bool = False,
     session_key: str = "",
 ) -> dict[str, Any]:
     """Build a request dict compatible with NAIImageCompanionExtensionAPI.generate_for_companion."""
     is_selfie = bool(_SELFIE_TAG_RE.search(illust.prompt or ""))
-    eff = resolve_effective_prefs(settings, companion_prefs, is_selfie=is_selfie)
+    policy = resolve_companion_image_policy(companion_prefs, is_selfie=is_selfie)
 
     use_multi_char = bool(
         settings.enable_multi_char
@@ -439,28 +352,28 @@ def compose_nai_request(
     )
 
     should_prepend_fixed = bool(
-        eff["fixed_prompt"]
-        and eff["fixed_prompt_mode"] != "guide"
+        policy["fixed_prompt"]
+        and policy["fixed_prompt_mode"] != "guide"
         and not use_multi_char
-        and (not eff["apply_fixed_prompt_only_for_character"] or illust.mode != "scene_only")
+        and (not policy["apply_fixed_prompt_only_for_character"] or illust.mode != "scene_only")
     )
 
     if should_prepend_fixed:
-        final_prompt = merge_csv_tags(eff["fixed_prompt"], illust.prompt)
+        final_prompt = merge_csv_tags(policy["fixed_prompt"], illust.prompt)
     else:
         final_prompt = illust.prompt
 
-    final_negative = merge_csv_tags(eff["base_negative"], illust.negative)
+    final_negative = merge_csv_tags(policy["base_negative"], illust.negative)
     ratio = illust.ratio or settings.default_ratio
 
     req: dict[str, Any] = {
         "prompt_text": final_prompt,
-        "prompt_format": "nai",
         "subject_mode": illust.mode,
         "negative": final_negative,
-        "negative_mode": eff["negative_mode"],
+        "negative_mode": policy["negative_mode"],
         "workflow_kind": "text2img",
         "source": "auto_illust",
+        "character_source": "companion",
         "preserve_source_style": False,
         "allow_fallback_references": (illust.mode == "character" and not use_multi_char),
     }
@@ -473,9 +386,6 @@ def compose_nai_request(
             {"prompt": c["prompt"], "x": c["x"], "y": c["y"]}
             for c in illust.characters[:MAX_MULTI_CHARS]
         ]
-    # Avoid double character template injection when an effective fixed prompt is active or scene_only.
-    if bool(eff["fixed_prompt"]) or illust.mode == "scene_only":
-        req["character_source"] = "companion"
 
     return req
 

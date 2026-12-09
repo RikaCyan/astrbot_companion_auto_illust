@@ -1,15 +1,22 @@
-"""Unit tests for astrbot_plugin_auto_illust core logic."""
+"""Unit tests for astrbot_companion_auto_illust core logic and hooks."""
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
+
+ASTRBOT_APP_DIR = Path("/usr/lib/astrbot-desktop/backend/app")
+if ASTRBOT_APP_DIR.is_dir() and str(ASTRBOT_APP_DIR) not in sys.path:
+    sys.path.append(str(ASTRBOT_APP_DIR))
 
 from auto_illust_core import (  # noqa: E402
     HISTORY_SENT_MARKER,
@@ -21,14 +28,20 @@ from auto_illust_core import (  # noqa: E402
     build_system_instruction,
     compose_nai_request,
     extract_and_strip_illust,
-    is_nai5_model,
+    resolve_companion_image_policy,
 )
 from companion_bridge import (  # noqa: E402
+    is_companion_plugin_ready,
     is_image_tool_name,
     nai_supports_multi_char,
     request_has_companion_image_tool,
     resolve_nai_extension_api,
 )
+
+_MAIN_SPEC = importlib.util.spec_from_file_location("auto_illust_plugin_main", PLUGIN_DIR / "main.py")
+assert _MAIN_SPEC is not None and _MAIN_SPEC.loader is not None
+plugin_main = importlib.util.module_from_spec(_MAIN_SPEC)
+_MAIN_SPEC.loader.exec_module(plugin_main)
 
 
 class TestTagParsing(unittest.TestCase):
@@ -64,7 +77,6 @@ class TestTagParsing(unittest.TestCase):
         self.assertTrue(found)
         self.assertEqual(cleaned, "夕阳把海面染成了橘色。")
         assert req is not None
-        # Only canonical subject_mode / aspect_ratio / negative_prompt are accepted
         self.assertEqual(req.mode, "character")
         self.assertEqual(req.ratio, "")
         self.assertEqual(req.negative, "")
@@ -123,7 +135,6 @@ class TestTagParsing(unittest.TestCase):
         self.assertEqual(req.ratio, "3:2")
         self.assertEqual(req.prompt, "2people, night market, lantern light, bokeh")
         self.assertEqual(len(req.characters), 6)
-        # bool/NaN/Inf fall back to default_x / 0.5, out-of-range clamped to [0, 1]
         self.assertAlmostEqual(req.characters[0]["x"], round(1 / 7, 4))
         self.assertEqual(req.characters[0]["y"], 0.5)
         self.assertEqual(req.characters[1]["x"], 0.0)
@@ -133,115 +144,130 @@ class TestTagParsing(unittest.TestCase):
 
 
 class TestPromptAndRequestComposition(unittest.TestCase):
-    def test_static_instruction_determinism_and_variants(self) -> None:
+    def test_slim_instruction_determinism_and_variants(self) -> None:
         settings = AutoIllustSettings.from_config(
             {
-                "fixed_prompt_mode": "guide",
-                "character_fixed_prompt": "twintails, hazel eyes",
+                "enable_multi_char": True,
                 "custom_scene_guidance": "偏爱柔和日常光线",
             }
         )
-        a = build_system_instruction(
-            settings, is_nai5=True, multi_char_supported=True
-        )
-        b = build_system_instruction(
-            settings, is_nai5=True, multi_char_supported=True
-        )
+        a = build_system_instruction(settings, multi_char_supported=True)
+        b = build_system_instruction(settings, multi_char_supported=True)
         self.assertEqual(a, b)
         self.assertIn(PROTOCOL_MARKER, a)
         self.assertIn("[触发判断与正文纪律]", a)
         self.assertIn("[标签语法]", a)
-        self.assertNotIn("连续几轮", a)
-        self.assertNotIn("不确定是否需要时宁可不写", a)
-        self.assertIn("NovelAI Diffusion V5", a)
-        self.assertIn("1.3::tag::", a)
-        self.assertIn("twintails, hazel eyes", a)
+        self.assertIn("具体、鲜明、可直接定格入画的视觉瞬间", a)
+        self.assertIn("严禁在正文中提及该标签", a)
+        self.assertIn("companion_v2_image_generate", a)
+        self.assertIn("edit_preserve", a)
+        self.assertIn("subject_mode", a)
+        self.assertIn("aspect_ratio", a)
+        self.assertIn("negative_prompt", a)
         self.assertIn("<char x=", a)
         self.assertIn("偏爱柔和日常光线", a)
+        self.assertNotIn("NovelAI Diffusion V5", a)
+        self.assertNotIn("1.3::tag::", a)
+        self.assertNotIn("角色外貌参考：", a)
 
-    def test_slim_instruction_deduplicates_when_companion_tool_present(self) -> None:
-        settings = AutoIllustSettings.from_config(
+        no_multi = build_system_instruction(settings, multi_char_supported=False)
+        self.assertNotIn("<char x=", no_multi)
+
+        disabled_multi = AutoIllustSettings.from_config({"enable_multi_char": False})
+        self.assertNotIn("<char x=", build_system_instruction(disabled_multi, multi_char_supported=True))
+
+    def test_resolve_companion_image_policy_and_negative_modes(self) -> None:
+        safe_pol = resolve_companion_image_policy(
+            {
+                "fixed_prompt_mode": "prepend",
+                "apply_fixed_prompt_only_for_character": True,
+                "text2img_fixed_prompt": "twintails, hazel eyes",
+                "selfie_fixed_prompt": "",
+                "negative_mode": "safe_default",
+                "text2img_negative_prompt": "lowres, text, watermark",
+                "negative_prompt": "ignored_when_safe_default",
+            },
+            is_selfie=True,
+        )
+        self.assertEqual(safe_pol["fixed_prompt_mode"], "prepend")
+        self.assertEqual(safe_pol["fixed_prompt"], "twintails, hazel eyes")
+        self.assertEqual(safe_pol["negative_mode"], "merge")
+        self.assertEqual(safe_pol["base_negative"], "")
+
+        merge_pol = resolve_companion_image_policy(
             {
                 "fixed_prompt_mode": "guide",
-                "character_fixed_prompt": "twintails, hazel eyes",
-                "custom_scene_guidance": "偏爱柔和日常光线",
+                "negative_mode": "merge",
+                "negative_prompt": "extra fingers",
+                "text2img_negative_prompt": "lowres",
             }
         )
-        full = build_system_instruction(
-            settings,
-            is_nai5=True,
-            multi_char_supported=True,
-            companion_tool_present=False,
-        )
-        slim_a = build_system_instruction(
-            settings,
-            is_nai5=True,
-            multi_char_supported=True,
-            companion_tool_present=True,
-        )
-        slim_b = build_system_instruction(
-            settings,
-            is_nai5=True,
-            multi_char_supported=True,
-            companion_tool_present=True,
-        )
-        self.assertEqual(slim_a, slim_b)
-        self.assertIn(PROTOCOL_MARKER, slim_a)
-        # Shared judgment & discipline rules are identical in slim mode
-        self.assertIn("[触发判断与正文纪律]", slim_a)
-        self.assertIn("[标签语法]", slim_a)
-        self.assertIn("具体、鲜明、可直接定格入画的视觉瞬间", slim_a)
-        self.assertIn("严禁在正文中提及该标签", slim_a)
-        self.assertNotIn("连续几轮", slim_a)
-        # Syntax rules defer to companion_v2_image_generate instead of duplicating
-        self.assertIn("companion_v2_image_generate", slim_a)
-        self.assertIn("edit_preserve", slim_a)
-        self.assertIn("subject_mode", slim_a)
-        self.assertIn("aspect_ratio", slim_a)
-        self.assertIn("negative_prompt", slim_a)
-        self.assertIn("<char x=", slim_a)
-        self.assertIn("偏爱柔和日常光线", slim_a)
-        self.assertNotIn("1.3::tag::", slim_a)
-        self.assertNotIn("twintails, hazel eyes", slim_a)
-        self.assertLess(len(slim_a), len(full))
+        self.assertEqual(merge_pol["fixed_prompt_mode"], "guide")
+        self.assertEqual(merge_pol["negative_mode"], "merge")
+        self.assertEqual(merge_pol["base_negative"], "extra fingers")
 
-    def test_is_nai5_model(self) -> None:
-        self.assertTrue(is_nai5_model("nai-diffusion-5-full"))
-        self.assertTrue(is_nai5_model("nai-diffusion-5-curated"))
-        self.assertFalse(is_nai5_model("nai-diffusion-4-5-full"))
+        replace_pol = resolve_companion_image_policy(
+            {
+                "negative_mode": "replace",
+                "negative_prompt": "custom_only_neg",
+            }
+        )
+        self.assertEqual(replace_pol["negative_mode"], "replace")
+        self.assertEqual(replace_pol["base_negative"], "custom_only_neg")
 
     def test_compose_prepend_vs_scene_only_and_guide(self) -> None:
-        settings = AutoIllustSettings.from_config(
-            {
-                "character_fixed_prompt": "twintails, black hair ribbon",
-                "negative_prompt": "extra fingers",
-                "negative_mode": "merge",
-                "apply_fixed_prompt_only_for_character": True,
-                "default_ratio": "2:3",
-            }
-        )
+        settings = AutoIllustSettings.from_config({"default_ratio": "2:3"})
+        prepend_prefs = {
+            "fixed_prompt_mode": "prepend",
+            "apply_fixed_prompt_only_for_character": True,
+            "text2img_fixed_prompt": "twintails, black hair ribbon",
+            "selfie_fixed_prompt": "selfie_face, close-up",
+            "negative_mode": "safe_default",
+            "text2img_negative_prompt": "lowres, text, watermark",
+            "negative_prompt": "ignored_in_safe_default",
+        }
         char_req = compose_nai_request(
-            IllustRequest(prompt="drinking tea, cozy room", mode="character", negative="lowres"),
+            IllustRequest(prompt="drinking tea, cozy room", mode="character", negative="extra fingers"),
             settings,
+            companion_prefs=prepend_prefs,
             session_key="s1",
         )
-        self.assertTrue(char_req["prompt_text"].startswith("twintails, black hair ribbon, drinking tea"))
+        self.assertEqual(
+            char_req["prompt_text"],
+            "twintails, black hair ribbon, drinking tea, cozy room",
+        )
         self.assertEqual(char_req["negative_mode"], "merge")
-        self.assertEqual(char_req["negative"], "extra fingers, lowres")
+        self.assertEqual(char_req["negative"], "extra fingers")
         self.assertEqual(char_req["ratio"], "2:3")
         self.assertEqual(char_req["character_source"], "companion")
+        self.assertNotIn("prompt_format", char_req)
+        self.assertTrue(char_req["allow_fallback_references"])
 
         scene_req = compose_nai_request(
             IllustRequest(prompt="hot tea on wooden desk", mode="scene_only", ratio="16:9"),
             settings,
+            companion_prefs=prepend_prefs,
         )
         self.assertEqual(scene_req["prompt_text"], "hot tea on wooden desk")
         self.assertEqual(scene_req["ratio"], "16:9")
+        self.assertFalse(scene_req["allow_fallback_references"])
+        self.assertEqual(scene_req["character_source"], "companion")
+
+        scene_prepend_all = compose_nai_request(
+            IllustRequest(prompt="hot tea on wooden desk", mode="scene_only"),
+            settings,
+            companion_prefs={**prepend_prefs, "apply_fixed_prompt_only_for_character": False},
+        )
+        self.assertEqual(
+            scene_prepend_all["prompt_text"],
+            "twintails, black hair ribbon, hot tea on wooden desk",
+        )
 
         guide_prefs = {
             "fixed_prompt_mode": "guide",
             "apply_fixed_prompt_only_for_character": True,
             "text2img_fixed_prompt": "companion_fixed_tag",
+            "selfie_fixed_prompt": "selfie_fixed_tag",
             "negative_mode": "replace",
             "negative_prompt": "custom_only_neg",
         }
@@ -254,18 +280,34 @@ class TestPromptAndRequestComposition(unittest.TestCase):
         self.assertEqual(guided_req["negative_mode"], "replace")
         self.assertEqual(guided_req["negative"], "custom_only_neg, blurry")
 
+        guided_selfie_req = compose_nai_request(
+            IllustRequest(prompt="1girl, selfie, smiling", mode="character"),
+            settings,
+            companion_prefs=guide_prefs,
+        )
+        self.assertEqual(guided_selfie_req["prompt_text"], "1girl, selfie, smiling")
+
     def test_compose_multi_char_skips_fixed_prepend(self) -> None:
-        settings = AutoIllustSettings.from_config({"character_fixed_prompt": "twintails"})
+        settings = AutoIllustSettings.from_config({})
         illust = IllustRequest(
             prompt="2people, cafe",
             characters=({"prompt": "1girl, coffee", "x": 0.3, "y": 0.5},),
         )
-        req = compose_nai_request(illust, settings, multi_char_supported=True)
+        req = compose_nai_request(
+            illust,
+            settings,
+            companion_prefs={
+                "fixed_prompt_mode": "prepend",
+                "text2img_fixed_prompt": "twintails",
+            },
+            multi_char_supported=True,
+        )
         self.assertEqual(req["prompt_text"], "2people, cafe")
         self.assertEqual(len(req["characters"]), 1)
         self.assertFalse(req["allow_fallback_references"])
+        self.assertEqual(req["character_source"], "companion")
 
-    def test_compose_selfie_prefs_and_character_source_flags(self) -> None:
+    def test_compose_selfie_prefs_and_merge_negative(self) -> None:
         settings = AutoIllustSettings.from_config({})
         prefs = {
             "fixed_prompt_mode": "prepend",
@@ -278,30 +320,15 @@ class TestPromptAndRequestComposition(unittest.TestCase):
             "negative_prompt": "global_neg",
         }
         selfie_req = compose_nai_request(
-            IllustRequest(prompt="1girl, selfie, smiling", mode="character"),
+            IllustRequest(prompt="1girl, selfie, smiling", mode="character", negative="bad hands"),
             settings,
             companion_prefs=prefs,
         )
         self.assertEqual(selfie_req["prompt_text"], "selfie_face, close-up, 1girl, selfie, smiling")
-        self.assertEqual(selfie_req["negative"], "selfie_neg, global_neg")
+        self.assertEqual(selfie_req["negative_mode"], "merge")
+        self.assertEqual(selfie_req["negative"], "global_neg, bad hands")
         self.assertTrue(selfie_req["allow_fallback_references"])
         self.assertEqual(selfie_req["character_source"], "companion")
-
-        empty_fixed_req = compose_nai_request(
-            IllustRequest(prompt="1girl, cafe", mode="character"),
-            settings,
-            companion_prefs={"fixed_prompt_mode": "prepend", "text2img_fixed_prompt": ""},
-        )
-        self.assertTrue(empty_fixed_req["allow_fallback_references"])
-        self.assertNotIn("character_source", empty_fixed_req)
-
-        scene_req = compose_nai_request(
-            IllustRequest(prompt="rainy street", mode="scene_only"),
-            settings,
-            companion_prefs={"fixed_prompt_mode": "prepend", "text2img_fixed_prompt": ""},
-        )
-        self.assertFalse(scene_req["allow_fallback_references"])
-        self.assertEqual(scene_req["character_source"], "companion")
 
 
 class TestTrackerAndBridge(unittest.TestCase):
@@ -335,7 +362,6 @@ class TestTrackerAndBridge(unittest.TestCase):
         self.assertTrue(ok, reason)
         snap = tracker.reserve(umo)
 
-        # Next 2 turns blocked by turn cooldown (cooldown_turns=2 means >=2 turns gap)
         tracker.record_turn(umo)
         ok, reason = tracker.evaluate_gate(settings, umo, is_group=False)
         self.assertFalse(ok)
@@ -346,24 +372,20 @@ class TestTrackerAndBridge(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "cooldown_turns")
 
-        # 3rd turn after illustration passes turn cooldown, still blocked by time
         tracker.record_turn(umo)
         ok, reason = tracker.evaluate_gate(settings, umo, is_group=False)
         self.assertFalse(ok)
         self.assertEqual(reason, "cooldown_seconds")
 
-        # Release reservation restores quota & cooldown
         tracker.release(umo, snap)
         ok, reason = tracker.evaluate_gate(settings, umo, is_group=False)
         self.assertTrue(ok, reason)
 
-        # Probability gate
         rng_val[0] = 0.8
         ok, reason = tracker.evaluate_gate(settings, umo, is_group=False)
         self.assertFalse(ok)
         self.assertEqual(reason, "probability_skip")
 
-        # Daily limit reset on next day
         rng_val[0] = 0.1
         tracker.reserve(umo)
         now[0] += 100
@@ -390,13 +412,11 @@ class TestTrackerAndBridge(unittest.TestCase):
         snap = tracker.status_snapshot(settings, umo, is_group=False)
         self.assertEqual(snap["remaining_cooldown_turns"], 1)
 
-        # Immediate next turn is blocked (gap = 0 ordinary turns)
         tracker.record_turn(umo)
         ok, reason = tracker.evaluate_gate(settings, umo, is_group=False)
         self.assertFalse(ok)
         self.assertEqual(reason, "cooldown_turns")
 
-        # Turn after that passes (1 ordinary turn intervened)
         tracker.record_turn(umo)
         ok, reason = tracker.evaluate_gate(settings, umo, is_group=False)
         self.assertTrue(ok, reason)
@@ -420,6 +440,30 @@ class TestTrackerAndBridge(unittest.TestCase):
         self.assertFalse(request_has_companion_image_tool(req_without))
         self.assertFalse(request_has_companion_image_tool(SimpleNamespace()))
 
+    def test_is_companion_plugin_ready(self) -> None:
+        ready_meta = SimpleNamespace(
+            activated=True,
+            star_cls=SimpleNamespace(staging=SimpleNamespace(runtime=object())),
+        )
+        ctx_ready = SimpleNamespace(
+            get_registered_star=lambda name: ready_meta if name == "astrbot_plugin_private_companion" else None
+        )
+        self.assertTrue(is_companion_plugin_ready(ctx_ready))
+
+        inactive_meta = SimpleNamespace(
+            activated=False,
+            star_cls=SimpleNamespace(staging=SimpleNamespace(runtime=object())),
+        )
+        ctx_inactive = SimpleNamespace(get_registered_star=lambda name: inactive_meta)
+        self.assertFalse(is_companion_plugin_ready(ctx_inactive))
+
+        no_runtime_meta = SimpleNamespace(
+            activated=True,
+            star_cls=SimpleNamespace(staging=SimpleNamespace(runtime=None)),
+        )
+        ctx_no_rt = SimpleNamespace(get_registered_star=lambda name: no_runtime_meta)
+        self.assertFalse(is_companion_plugin_ready(ctx_no_rt))
+
     def test_resolve_nai_extension_api_checks_enabled_and_credential(self) -> None:
         def make_ctx(status_payload: dict) -> SimpleNamespace:
             ext_api = SimpleNamespace(
@@ -441,6 +485,57 @@ class TestTrackerAndBridge(unittest.TestCase):
         self.assertIsNotNone(api)
         self.assertEqual(st.get("default_model"), "nai-diffusion-5-full")
 
+    def test_on_llm_request_requires_companion_tool_and_prefs(self) -> None:
+        class FakeEvent:
+            def __init__(self, umo: str = "private:u1") -> None:
+                self.unified_msg_origin = umo
+                self._extras: dict = {}
+
+            def get_group_id(self) -> str:
+                return ""
+
+            def get_extra(self, key: str, default=None):
+                return self._extras.get(key, default)
+
+            def set_extra(self, key: str, val) -> None:
+                self._extras[key] = val
+
+        plugin = plugin_main.AutoIllustPlugin(context=SimpleNamespace(), config={"enabled": True})
+        nai_api = SimpleNamespace()
+        nai_status = {"default_model": "nai-diffusion-5-full", "supports_multi_char": True}
+        req_with_tool = SimpleNamespace(
+            system_prompt="base",
+            func_tool=SimpleNamespace(tools=[SimpleNamespace(name="companion_v2_image_generate")]),
+        )
+        req_no_tool = SimpleNamespace(
+            system_prompt="base",
+            func_tool=SimpleNamespace(tools=[SimpleNamespace(name="memory_recall")]),
+        )
+
+        with (
+            patch.object(plugin_main, "resolve_nai_extension_api", return_value=(nai_api, nai_status)),
+            patch.object(plugin_main, "read_companion_image_prefs", return_value={"fixed_prompt_mode": "guide"}),
+        ):
+            ev_no_tool = FakeEvent()
+            asyncio.run(plugin.on_llm_request(ev_no_tool, req_no_tool))  # type: ignore[arg-type]
+            self.assertEqual(req_no_tool.system_prompt, "base")
+
+            ev_ok = FakeEvent()
+            asyncio.run(plugin.on_llm_request(ev_ok, req_with_tool))  # type: ignore[arg-type]
+            self.assertIn(PROTOCOL_MARKER, req_with_tool.system_prompt)
+            self.assertEqual(ev_ok.get_extra(plugin_main._EXTRA_COMPANION_PREFS), {"fixed_prompt_mode": "guide"})
+
+        req_no_prefs = SimpleNamespace(
+            system_prompt="base",
+            func_tool=SimpleNamespace(tools=[SimpleNamespace(name="companion_v2_image_generate")]),
+        )
+        with (
+            patch.object(plugin_main, "resolve_nai_extension_api", return_value=(nai_api, nai_status)),
+            patch.object(plugin_main, "read_companion_image_prefs", return_value=None),
+        ):
+            asyncio.run(plugin.on_llm_request(FakeEvent(), req_no_prefs))  # type: ignore[arg-type]
+            self.assertEqual(req_no_prefs.system_prompt, "base")
+
     def test_append_sent_marker_to_history(self) -> None:
         history = [
             {"role": "user", "content": "窗外风景好美"},
@@ -454,13 +549,11 @@ class TestTrackerAndBridge(unittest.TestCase):
         self.assertTrue(changed)
         self.assertIn(HISTORY_SENT_MARKER, history[1]["content"])
         self.assertNotIn(HISTORY_SENT_MARKER, history[3]["content"])
-        # Idempotent
         self.assertFalse(
             append_sent_marker_to_history(
                 history, reply_text="晚霞把整个阳台都染红了呢。"
             )
         )
-        # Non-empty reply_text that does not match must NOT fall back to latest_assistant
         self.assertFalse(
             append_sent_marker_to_history(
                 history, reply_text="完全不存在的另一段回复内容"

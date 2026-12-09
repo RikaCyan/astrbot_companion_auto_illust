@@ -1,4 +1,4 @@
-"""AstrBot plugin: single-turn autonomous scene illustration via inline tags & NAI."""
+"""AstrBot plugin (astrbot_companion_auto_illust): companion-only single-turn scene illustration."""
 
 from __future__ import annotations
 
@@ -37,11 +37,11 @@ try:
         build_system_instruction,
         compose_nai_request,
         extract_and_strip_illust,
-        is_nai5_model,
         strip_illust_tags,
     )
     from .companion_bridge import (
         companion_turn_already_sent_image,
+        is_companion_plugin_ready,
         is_image_tool_name,
         nai_supports_multi_char,
         read_companion_image_prefs,
@@ -59,11 +59,11 @@ except ImportError:  # pragma: no cover
         build_system_instruction,
         compose_nai_request,
         extract_and_strip_illust,
-        is_nai5_model,
         strip_illust_tags,
     )
     from companion_bridge import (  # type: ignore[no-redef]
         companion_turn_already_sent_image,
+        is_companion_plugin_ready,
         is_image_tool_name,
         nai_supports_multi_char,
         read_companion_image_prefs,
@@ -122,7 +122,7 @@ def _strip_chain_tags(chain: Any) -> bool:
 
 
 class AutoIllustPlugin(Star):
-    """单轮场景自动配图插件（1 次主模型调用，直连 NAI 生图）。"""
+    """陪伴单轮场景自动配图插件（1 次主模型调用，直连 NAI 生图）。"""
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context, config)
@@ -134,12 +134,14 @@ class AutoIllustPlugin(Star):
     async def initialize(self) -> None:
         self._reload_settings()
         _, nai_status = resolve_nai_extension_api(self.context)
+        companion_ready = is_companion_plugin_ready(self.context)
         logger.info(
-            "[AutoIllust] 插件已加载 enabled=%s private=%s group=%s delivery=%s nai_ready=%s",
+            "[AutoIllust] 插件已加载 enabled=%s private=%s group=%s delivery=%s companion_ready=%s nai_ready=%s",
             self.settings.enabled,
             self.settings.private_enabled,
             self.settings.group_enabled,
             self.settings.delivery_mode,
+            companion_ready,
             bool(nai_status),
         )
 
@@ -196,6 +198,17 @@ class AutoIllustPlugin(Star):
                     logger.info("[AutoIllust] 跳过注入 session=%s reason=%s", umo, reason)
                 return
 
+            if not request_has_companion_image_tool(req):
+                if self.settings.debug:
+                    logger.info("[AutoIllust] 本轮未挂载 companion_v2_image_generate 工具，跳过注入 session=%s", umo)
+                return
+
+            companion_prefs = read_companion_image_prefs(self.context, event)
+            if companion_prefs is None:
+                if self.settings.debug:
+                    logger.info("[AutoIllust] 未读取到陪伴插件图片配置，跳过注入 session=%s", umo)
+                return
+
             ext_api, nai_status = resolve_nai_extension_api(self.context)
             if ext_api is None:
                 if self.settings.debug:
@@ -206,30 +219,20 @@ class AutoIllustPlugin(Star):
             if PROTOCOL_MARKER in sys_prompt:
                 return
 
-            companion_prefs = (
-                read_companion_image_prefs(self.context, event)
-                if self.settings.sync_companion_settings
-                else None
-            )
             event.set_extra(_EXTRA_COMPANION_PREFS, companion_prefs)
-            companion_tool_present = request_has_companion_image_tool(req)
 
             instruction = build_system_instruction(
                 self.settings,
-                companion_prefs=companion_prefs,
-                is_nai5=is_nai5_model(nai_status.get("default_model")),
                 multi_char_supported=nai_supports_multi_char(nai_status),
-                companion_tool_present=companion_tool_present,
             )
             req.system_prompt = f"{sys_prompt}\n\n{instruction}" if sys_prompt else instruction
             if self.settings.debug:
                 logger.info(
-                    "[AutoIllust] 已注入协议 session=%s model=%s multi_char=%s companion=%s slim=%s",
+                    "[AutoIllust] 已注入精简协议 session=%s model=%s multi_char=%s fixed_mode=%s",
                     umo,
                     nai_status.get("default_model", ""),
                     nai_supports_multi_char(nai_status),
-                    companion_prefs is not None,
-                    companion_tool_present,
+                    companion_prefs.get("fixed_prompt_mode", "prepend"),
                 )
         except Exception:
             logger.exception("[AutoIllust] on_llm_request 注入异常")
@@ -327,8 +330,13 @@ class AutoIllustPlugin(Star):
                 return
 
             companion_prefs = event.get_extra(_EXTRA_COMPANION_PREFS, None)
-            if companion_prefs is None and self.settings.sync_companion_settings:
+            if companion_prefs is None:
                 companion_prefs = read_companion_image_prefs(self.context, event)
+            if not isinstance(companion_prefs, dict):
+                self.tracker.stats["skip_companion_missing"] += 1
+                if self.settings.debug:
+                    logger.info("[AutoIllust] 未读取到陪伴插件图片配置，跳过标签生图 session=%s", umo)
+                return
 
             nai_req = compose_nai_request(
                 illust,
@@ -475,7 +483,7 @@ class AutoIllustPlugin(Star):
 
     @filter.command("自动配图", alias={"autoillust", "ai配图"})
     async def cmd_auto_illust(self, event: AstrMessageEvent, action: str = "状态") -> None:
-        """查看或控制当前会话的单轮场景自动配图开关与冷却。"""
+        """查看或控制当前会话的陪伴单轮场景自动配图开关与冷却。"""
         self._reload_settings()
         if self.settings.admin_only_commands and not event.is_admin():
             yield event.plain_result("该指令仅管理员可用。")
@@ -504,16 +512,18 @@ class AutoIllustPlugin(Star):
 
         snap = self.tracker.status_snapshot(self.settings, umo, is_group=is_group)
         ext_api, nai_status = resolve_nai_extension_api(self.context)
+        companion_ready = is_companion_plugin_ready(self.context)
         daily_cap = "不限" if self.settings.daily_limit <= 0 else str(self.settings.daily_limit)
         override_text = (
             "跟随全局" if snap["override"] is None else ("会话强制开启" if snap["override"] else "会话强制关闭")
         )
         lines = [
-            "单轮场景自动配图状态：",
+            "陪伴单轮场景自动配图状态：",
             f"- 当前会话生效：{'开启' if snap['enabled'] else '关闭'}（{override_text} / {snap['scope_reason']}）",
             f"- 发送模式：{self.settings.delivery_mode} | 概率：{self.settings.probability:.0%}",
             f"- 今日已用：{snap['daily_count']} / {daily_cap}",
             f"- 冷却剩余：{snap['remaining_cooldown_turns']} 轮 / {snap['remaining_cooldown_seconds']} 秒",
+            f"- 陪伴插件：{'已就绪' if companion_ready else '未就绪'}",
             f"- NAI 直连：{'已就绪 (' + str(nai_status.get('default_model') or 'default') + ')' if ext_api else '未就绪'}",
             f"- 累计统计：解析={snap['stats'].get('tags_parsed', 0)} "
             f"异步发送={snap['stats'].get('sent_followup', 0)} "

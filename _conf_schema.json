@@ -48,44 +48,6 @@
     "default": 8,
     "hint": "单个会话每天最多自动配图张数；0 或 -1 表示不限。"
   },
-  "sync_companion_settings": {
-    "description": "联动「我会永远陪着你」角色固定词与负面词策略",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后，若安装了陪伴插件且当前会话已绑定角色，自动同步其固定词、注入方式与负面策略，并在已调用正规生图工具时自动跳过。"
-  },
-  "fixed_prompt_mode": {
-    "description": "固定提示词注入方式（独立/兜底）",
-    "type": "string",
-    "options": ["prepend", "guide"],
-    "default": "prepend",
-    "hint": "未联动陪伴插件时生效：prepend=后台自动拼入角色固定词；guide=写入协议让模型按镜头视角按需选用。"
-  },
-  "apply_fixed_prompt_only_for_character": {
-    "description": "仅含角色画面附加固定词",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后，纯风景或纯静物（scene_only）画面不会强制拼入角色外观固定词。"
-  },
-  "character_fixed_prompt": {
-    "description": "角色固定外观提示词（独立/兜底）",
-    "type": "text",
-    "default": "",
-    "hint": "未安装陪伴插件或陪伴插件未填固定词时作为兜底使用（英文标签，逗号分隔）。"
-  },
-  "negative_mode": {
-    "description": "NAI 负面提示词策略（独立/兜底）",
-    "type": "string",
-    "options": ["merge", "replace"],
-    "default": "merge",
-    "hint": "merge=保留 NAI 插件默认负面词并合并额外排除项；replace=用配置及单次负面词替换 NAI 插件默认负面词。"
-  },
-  "negative_prompt": {
-    "description": "额外负面提示词（独立/兜底）",
-    "type": "text",
-    "default": "",
-    "hint": "未联动陪伴插件或补充额外排除项时生效（英文标签，逗号分隔）。"
-  },
   "default_ratio": {
     "description": "默认画面比例（可选）",
     "type": "string",
