@@ -1,6 +1,6 @@
 # astrbot_companion_auto_illust · 陪伴单轮场景自动配图
 
-一个专为 **「我会永远陪着你 V2」**（`astrbot_plugin_private_companion`）设计的轻量 AstrBot 插件：让大模型在普通聊天中自主判断当前语境是否具有画面感，并通过**单轮隐藏标签**直连 `astrbot_plugin_nai_image` 自动补发场景插图。
+自用 `astrbot_plugin_private_companion` 扩展插件：让大模型在普通聊天中自主判断当前语境是否具有画面感，并通过**单轮隐藏标签**直连 `astrbot_plugin_nai_image` 自动补发场景插图。
 
 **仅适合在主对话模型为指令遵循性高且成本大于生图模型的重型模型时使用！**
 
