@@ -2,7 +2,7 @@ name: astrbot_companion_auto_illust
 display_name: 陪伴单轮场景自动配图
 author: RikaCyan
 license: MIT
-version: v2.0.0
+version: v1.0.1
 repo: https://github.com/RikaCyan/astrbot_companion_auto_illust
 desc: 专为「我会永远陪着你 V2」打造的单轮隐藏标签场景自动配图插件：1 次主模型调用即可由 AI 自主判断画面感并静默直连 NAI 生图，自动同步陪伴插件角色固定词注入方式与负面策略。
 help: |
